@@ -1,3 +1,4 @@
+#include "anticopia.h"
 #include "arg.h"
 #include "common.h"
 #include "download.h"
@@ -712,7 +713,7 @@ void server_tokens::insert(const llama_tokens & inp_tokens) {
 }
 
 const llama_tokens & server_tokens::get_tokens() const {
-    GGML_ASSERT(!has_mtmd);
+    GGML_ASSERT(!has_mtmd || map_idx_to_media.empty());
     return tokens;
 }
 
@@ -1644,6 +1645,20 @@ json oaicompat_chat_params_parse(
 
     common_chat_templates_inputs inputs;
     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
+    // Z6 (LLAMA_Z6_ANTICOPIA): i pezzi di ragionamento già scritti prima escono dal prompt
+    {
+        const auto pa = common_anticopia_get_params(json_value(body, "anticopia", -1));
+        if (pa.comprime()) {
+            if (const size_t n = common_anticopia_comprimi(inputs.messages, pa.ripetute, pa.nota)) {
+                SRV_INF("anticopia: tolte dal prompt %zu azioni ripetute di fila con lo stesso esito, restano %zu messaggi\n", n, inputs.messages.size());
+            }
+        }
+        if (pa.sfronda()) {
+            if (const size_t n = common_anticopia_sfronda(inputs.messages, pa.quota, pa.min_resto)) {
+                SRV_INF("anticopia: accorciati nel prompt %zu ragionamenti passati, su %zu messaggi\n", n, inputs.messages.size());
+            }
+        }
+    }
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();

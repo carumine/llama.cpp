@@ -517,6 +517,8 @@ static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * pa
                                       const mtmd_helper_video_init_params & params);
 static void mtmd_helper_video_set_id(mtmd_helper_video * vctx, const std::string & id);
 
+mtmd_bitmap * mtmd_z6_ready_bitmap(const mtmd_context * ctx, const std::string & id); // Z6 (L92): in mtmd.cpp
+
 static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_context * ctx, const char * fname,
                                                                const unsigned char * buf, size_t len, bool placeholder,
                                                                mtmd_helper_init_opt opt) {
@@ -526,6 +528,9 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
     if (!placeholder) {
         // use sha256 to prevent cache poisoning
         id = hash_sha256_hex(buf, len);
+        if (mtmd_bitmap * ready = mtmd_z6_ready_bitmap(ctx, id)) {
+            return {ready, nullptr};
+        }
     }
 
     if (audio_helpers::is_audio_file((const char *)buf, len)) {

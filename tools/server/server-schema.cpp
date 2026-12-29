@@ -1,5 +1,6 @@
 #include "server-schema.h"
 
+#include "anticopia.h"
 #include "json-schema-to-grammar.h"
 
 #include <unordered_set>
@@ -351,6 +352,16 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
 
     add((new field_bool("reasoning_control", params.sampling.reasoning_control))
         ->set_desc("Create the budget sampler on demand so reasoning can be ended at runtime"));
+
+    add((new field_num("anticopia", params.sampling.anticopia))
+        ->set_hard_limits(-1, COMMON_ANTICOPIA_MODO_MAX)
+        ->set_desc("Z6: guard against copied reasoning, bit flags as in LLAMA_Z6_ANTICOPIA (-1 = use the environment)"));
+
+    add((new field_str("anticopia_messaggio"))
+        ->set_desc("Z6: text that interrupts a copied reasoning (empty = use the environment)")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            ctx.params.sampling.anticopia_messaggio = json_value(data, "anticopia_messaggio", std::string());
+        }));
 
     add((new field_num("reasoning_budget_tokens", params.sampling.reasoning_budget_tokens))
         ->set_hard_limits(-1, INT32_MAX)

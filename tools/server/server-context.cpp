@@ -13,6 +13,7 @@
 #include "server-slot-sched.h"
 #include "server-stream.h"
 
+#include "anticopia.h"
 #include "build-info.h"
 #include "common.h"
 #include "fit.h"
@@ -320,6 +321,9 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
+    // Z6: flag con cui spec_ckpt.data_tgt e' stato salvato l'ultima volta; il ricarico deve usare gli stessi,
+    // anche se nel frattempo il server e' ripiegato dal device all'host (VRAM esaurita) per un altro slot
+    llama_state_seq_flags spec_ckpt_flags_saved = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
@@ -459,6 +463,7 @@ struct server_slot {
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
+    std::string           z6_accepted; // a digit for each verification, only with LLAMA_Z6_TAPPE
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
@@ -503,6 +508,7 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        z6_accepted.clear();
 
         n_predict_max = -1;
 
@@ -730,6 +736,8 @@ struct server_slot {
 
             state = SLOT_STATE_IDLE;
 
+            common_speculative_z6_flush(spec); // Z6 (L50): what comes next can read the memory of the draft
+
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
             if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -871,6 +879,9 @@ struct server_slot {
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
+            if (!z6_accepted.empty()) {
+                SLT_TRC(*this, "Z6 accettati: %s\n", z6_accepted.c_str());
+            }
         }
 
         common_speculative_print_stats(spec);
@@ -1185,6 +1196,13 @@ private:
 
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
+    // Z6 (LLAMA_Z6_SPEC_CKPT_DEVICE, spenta di default): flag dello stato speculativo del target (spec_ckpt).
+    // Da spenta vale PARTIAL_ONLY, identico a prima. Con ON_DEVICE la copia dello stato ricorrente resta nei
+    // buffer della GPU (mem_storage del contesto, una copia per sequenza) e sull'host viaggia solo l'intestazione:
+    // niente copia di ~54 MiB su PCIe a ogni bozza. Vale solo per spec_ckpt: i context checkpoints della prompt
+    // cache restano sull'host, perche' una seconda get ON_DEVICE sulla stessa sequenza sovrascriverebbe la copia.
+    llama_state_seq_flags spec_ckpt_flags_tgt = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+
     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
     bool can_share_prompt = false;
 
@@ -1329,6 +1347,8 @@ private:
         load_progress_data load_progress_spec  (this, "spec_model");
 
         const bool is_resume = sleeping;
+
+        common_anticopia_get_params(); // Z6 (LLAMA_Z6_ANTICOPIA): un valore non valido ferma il server qui, non alla prima richiesta
 
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
@@ -1610,6 +1630,15 @@ private:
 
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
+
+            // Z6: la variabile si legge una volta sola, e solo nel percorso a checkpoint (stato ricorrente senza
+            // rimozione parziale), l'unico in cui il server salva lo stato del target a ogni bozza. Negli altri
+            // percorsi (PART, RS) spec_ckpt non viene usato per il target e la variabile non ha effetto.
+            const char * LLAMA_Z6_SPEC_CKPT_DEVICE = getenv("LLAMA_Z6_SPEC_CKPT_DEVICE");
+            if (LLAMA_Z6_SPEC_CKPT_DEVICE && atoi(LLAMA_Z6_SPEC_CKPT_DEVICE) > 0) {
+                spec_ckpt_flags_tgt |= LLAMA_STATE_SEQ_FLAGS_ON_DEVICE;
+                SRV_INF("%s", "Z6: speculative checkpoints of the target stay on device (LLAMA_Z6_SPEC_CKPT_DEVICE=1)\n");
+            }
         }
 
         // setup slots
@@ -3039,6 +3068,8 @@ private:
 
         cur.id_task = id_task;
 
+        common_speculative_z6_flush(spec.get()); // Z6 (L50)
+
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
@@ -4120,6 +4151,7 @@ private:
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
+                common_speculative_z6_flush(spec.get()); // Z6 (L50)
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
 
@@ -4202,7 +4234,11 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // Z6 (L80): the prompt does not change until the draft is there: no copy of all its tokens at each step
+                        const bool z6_same = z6_quick_step() && slot.prompt.tokens.n_media() == 0;
+                        if (!z6_same) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -4211,7 +4247,7 @@ private:
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
+                            /* .prompt   = */ z6_same ? &slot.prompt.tokens.get_tokens() : &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
@@ -4226,8 +4262,10 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
-            queue_tasks.yield_to_queue([&]() {
+            z6_yield_to_queue((int32_t) drafting.size(), [&]() {
+                llama_z6_stage("bozza");
                 common_speculative_draft(spec.get());
+                llama_z6_stage("bozza finita");
             });
         }
 
@@ -4246,7 +4284,9 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
+                // Z6 (L50): the chain keeps the cell of the last token, which process() would compute again
+                const llama_pos n_kept = common_speculative_z6_chained(spec.get()) ? 1 : 0;
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1 + n_kept, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
             }
@@ -4262,14 +4302,25 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    // Z6: con ON_DEVICE i tensori restano sulla GPU e sull'host va solo l'intestazione
+                    if (!ckpt.update_tgt(ctx_tgt, slot.id, spec_ckpt_flags_tgt)) {
+                        // Z6: la copia su device si alloca alla prima bozza, dopo che --moe-cache-fit ha gia'
+                        // riempito la VRAM: se manca spazio si torna per sempre al percorso host, che e' lo
+                        // stesso della variabile spenta, e si rifa' il salvataggio prima di verificare la bozza
+                        SLT_WRN(slot, "%s", "Z6: no VRAM for the on-device speculative checkpoint, falling back to host checkpoints\n");
+                        spec_ckpt_flags_tgt &= ~((llama_state_seq_flags) LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                        ckpt.update_tgt(ctx_tgt, slot.id, spec_ckpt_flags_tgt);
+                    }
+                    slot.spec_ckpt_flags_saved = spec_ckpt_flags_tgt;
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
 
-                    SLT_DBG(slot, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, size = %.3f MiB, draft = %.3f MiB)\n",
+                    // Z6: con ON_DEVICE size() conta solo l'intestazione (pochi KiB), il segno evita di leggerlo come un calo
+                    SLT_DBG(slot, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, size = %.3f MiB%s, draft = %.3f MiB)\n",
                             ckpt.pos_min, ckpt.pos_max, slot.prompt.n_tokens(),
                             (float) ckpt.size() / 1024 / 1024,
+                            (spec_ckpt_flags_tgt & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) ? " (tensors on device)" : "",
                             (float) ckpt.data_dft.size() / 1024 / 1024);
                 }
 
@@ -4904,7 +4955,8 @@ private:
                     }
 
                     // do not checkpoint after mtmd chunks
-                    do_checkpoint = do_checkpoint && !has_mtmd;
+                    // Z6 (L91): unless LLAMA_Z6_CKPT_IMMAGINE=1: a prompt that ends with an image has no later checkpoint, the next one encodes it again
+                    do_checkpoint = do_checkpoint && (!has_mtmd || z6_checkpoint_after_image());
 
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
@@ -5059,6 +5111,63 @@ private:
         return true;
     }
 
+    // Z6 (L68): LLAMA_Z6_PASSO_SVELTO=1: nothing between two steps of a few tokens that has no effect on them: the two wakes of the thread of the queue for
+    // each yield (a task waits for less than a step instead), and the copy of the sampler if no checkpoint can need it
+    static bool z6_quick_step() {
+        static const bool on = [] {
+            const char * v   = getenv("LLAMA_Z6_PASSO_SVELTO");
+            const bool   res = v != nullptr && atoi(v) != 0;
+            if (res) {
+                SRV_INF("%s", "LLAMA_Z6_PASSO_SVELTO: no yield to the queue in the steps of a few tokens\n");
+            }
+            return res;
+        }();
+        return on;
+    }
+
+    static bool z6_checkpoint_after_image() {
+        static const bool on = [] {
+            const char * v = getenv("LLAMA_Z6_CKPT_IMMAGINE");
+            return v != nullptr && atoi(v) != 0;
+        }();
+        return on;
+    }
+
+    void z6_yield_to_queue(int32_t n_tokens, std::function<void()> && work) {
+        if (z6_quick_step() && n_tokens <= 64) {
+            work();
+        } else {
+            queue_tasks.yield_to_queue(std::move(work));
+        }
+    }
+
+    // Z6 (L64): LLAMA_Z6_TESTA_PRIMA: the logits of the tokens that the model chooses nearly always are there while the others are still computed: with them
+    // the next draft starts now, for the tokens that the verification will find if no other one is chosen
+    void z6_guess(const llama_tokens & drafted) {
+        server_slot * found = nullptr;
+        for (auto & slot : slots) {
+            if (slot.state != SLOT_STATE_GENERATING || slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+                continue;
+            }
+            if (found != nullptr) {
+                return;
+            }
+            found = &slot;
+        }
+        if (found == nullptr || found->spec_is_replay || !found->spec_draft_q.empty() || !common_speculative_get_synth_probs(spec.get()).empty() ||
+                found->spec_i_batch.size() != drafted.size() + 1 || !llama_z6_first_wait(ctx_tgt)) {
+            return;
+        }
+        llama_z6_stage("testa prima");
+        int32_t     n_accepted = 0;
+        llama_token id_last    = LLAMA_TOKEN_NULL;
+        if (common_sampler_z6_guess(found->smpl.get(), ctx_tgt, found->spec_i_batch, drafted, n_accepted, id_last)) {
+            llama_z6_stage("scelta prima");
+            common_speculative_z6_guess(spec.get(), found->id, n_accepted, id_last);
+            llama_z6_stage("bozza prima");
+        }
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -5095,12 +5204,61 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
-        queue_tasks.yield_to_queue([&]() {
+        // Z6 (L33): LLAMA_Z6_BOZZA_SOTTO_TESTA=1: the drafter catches up with the batch before the wait for the logits. With LLAMA_Z6_RIGHE_H its device
+        // has the rows of the target before the output head, which another device computes, so the two overlap
+        static const bool z6_process_first = [] {
+            const char * v  = getenv("LLAMA_Z6_BOZZA_SOTTO_TESTA");
+            const bool   on = v != nullptr && atoi(v) != 0;
+            if (on) {
+                SRV_INF("%s", "LLAMA_Z6_BOZZA_SOTTO_TESTA: the drafter processes the batch before the logits are ready\n");
+            }
+            return on;
+        }();
+        bool z6_processed    = false;
+        bool z6_processed_ok = true;
+        const bool           z6_chained = common_speculative_z6_chained(spec.get()); // Z6 (L50)
+        const llama_tokens * z6_drafted = nullptr;
+        z6_yield_to_queue(batch.view.size(), [&]() {
+            if (!z6_chained) {
+                common_speculative_z6_flush(spec.get());
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            llama_z6_stage("t decode finita");
+            if (z6_chained) {
+                z6_drafted = common_speculative_z6_resolve(spec.get());
+                llama_z6_stage("token della bozza");
+            }
             if (ret == 0 && has_output) {
+                if (z6_process_first && spec) {
+                    z6_processed    = true;
+                    z6_processed_ok = common_speculative_process(spec.get(), batch.view);
+                    llama_z6_stage("recupero finito");
+                    if (z6_drafted != nullptr && z6_processed_ok) {
+                        z6_guess(*z6_drafted);
+                    }
+                }
                 llama_synchronize(ctx_tgt);
+                llama_z6_stage("logit pronti");
             }
         });
+
+        if (z6_drafted != nullptr) { // Z6 (L51): the tokens of the draft in place of the placeholders
+            for (auto & slot : slots) {
+                if (slot.state != SLOT_STATE_GENERATING || slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+                    continue;
+                }
+                GGML_ASSERT(slot.spec_draft.size() == z6_drafted->size() && slot.spec_i_batch.size() == z6_drafted->size() + 1);
+                slot.spec_draft = *z6_drafted;
+                for (size_t i = 0; i < slot.spec_draft.size(); ++i) {
+                    batch.tokens[slot.spec_i_batch[i + 1]].token = slot.spec_draft[i];
+                }
+                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - slot.spec_draft.size());
+                slot.prompt.tokens.insert(slot.spec_draft);
+            }
+        }
+        if (ret != 0 && z6_chained) {
+            common_speculative_z6_drop(spec.get());
+        }
 
         if (ret != 0) {
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
@@ -5171,10 +5329,12 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            bool ok = z6_processed_ok;
+            if (!z6_processed) {
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -5348,8 +5508,14 @@ private:
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
             // verify and try to accept the draft
+            llama_z6_stage("verifica");
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+                common_sampler_ptr smpl_save(z6_quick_step() && !use_ckpt_tgt ? nullptr : common_sampler_clone(slot.smpl.get()));
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5373,13 +5539,9 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+                llama_z6_stage("scelta");
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5394,9 +5556,12 @@ private:
 
                         const auto & ckpt = slot.spec_ckpt;
 
-                        SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
+                        SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu%s)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size(),
+                                (slot.spec_ckpt_flags_saved & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) ? " (tensors on device)" : "");
 
-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                        // Z6: stessi flag del salvataggio in update_slots (quelli dello slot, non quelli correnti del
+                        // server): con ON_DEVICE la lettura prende i tensori da mem_storage
+                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, slot.spec_ckpt_flags_saved));
 
                         if (slot.ctx_dft) {
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
@@ -5415,7 +5580,9 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
+                llama_z6_stage("prima di accept");
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                llama_z6_stage("accept");
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5441,6 +5608,9 @@ private:
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
             }
+            if (static const bool z6_stages = getenv("LLAMA_Z6_TAPPE") != nullptr; z6_stages) {
+                slot.z6_accepted += (char) ('0' + std::min<size_t>(n_accepted, 9));
+            }
 
             // add accepted tokens to the prompt
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
@@ -5449,7 +5619,14 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            llama_z6_stage("prima di seq_rm");
+            if (common_speculative_z6_guessed(spec.get())) {
+                // Z6 (L64): the memory of the draft already has the tokens of the next one
+                common_memory { ctx_tgt, nullptr }.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            } else {
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            }
+            llama_z6_stage("seq_rm");
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
@@ -5475,6 +5652,7 @@ private:
             }
 
             slot.print_timings_tg();
+            llama_z6_stage("token mandati");
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });

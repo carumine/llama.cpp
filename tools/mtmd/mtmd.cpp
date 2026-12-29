@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -205,6 +206,7 @@ struct mtmd_bitmap {
     bool mergeable = false; // [QWEN_VIDEO] set only on frames of the same video
     bool is_video  = false; // see mtmd_bitmap_set_is_video()
     std::string transcript; // see mtmd_bitmap_set_transcript()
+    std::shared_ptr<const mtmd_image_preproc_out> z6_ready; // Z6 (L92): already preprocessed, then the pixels are not here
 
     // lazy-loaded bitmap
     mtmd_bitmap_lazy_callback lazy_callback = nullptr;
@@ -816,6 +818,75 @@ static llama_model * mtmd_voxcpm2_res_load(const char * fname, ggml_backend_dev_
     return model;
 }
 
+// Z6 (L90): LLAMA_Z6_MMPROJ_RAM=1: the weights of the projector stay in pinned host memory and a GPU is used only while an
+// image is encoded: they are copied there a few layers at a time, so it takes the compute buffer only, given back at the end
+static bool mtmd_z6_mmproj_ram() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_Z6_MMPROJ_RAM");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return on;
+}
+
+// Z6 (L92): LLAMA_Z6_IMMAGINI_PRONTE=<MiB>: a client that keeps its images in the conversation sends them again with every request,
+// and each time they were decoded and preprocessed from scratch. The preprocessed images stay here, found by the sha256 of the file
+struct z6_ready_images {
+    const size_t max_bytes;
+
+    z6_ready_images(size_t max_bytes) : max_bytes(max_bytes) {}
+
+    static std::unique_ptr<z6_ready_images> from_env() {
+        const char * v = getenv("LLAMA_Z6_IMMAGINI_PRONTE");
+        const int mib = v != nullptr ? atoi(v) : 0;
+        return std::unique_ptr<z6_ready_images>(mib > 0 ? new z6_ready_images((size_t) mib << 20) : nullptr);
+    }
+
+    // a bitmap without pixels that add_media() takes as it is, nullptr if the image was never seen
+    mtmd_bitmap * find(const std::string & id) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->id == id) {
+                entries.splice(entries.begin(), entries, it); // the last used is the last to go
+                auto * bitmap = new mtmd_bitmap(nullptr, it->nx, it->ny);
+                bitmap->id       = id;
+                bitmap->z6_ready = it->out;
+                return bitmap;
+            }
+        }
+        return nullptr;
+    }
+
+    void add(const mtmd_bitmap & bitmap, const mtmd_image_preproc_out & out) {
+        size_t bytes = out.overview.n_elements() * sizeof(float);
+        for (const auto & e : out.entries) {
+            bytes += e.n_elements() * sizeof(float);
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto & e : entries) {
+            if (e.id == bitmap.id) {
+                return; // the same image twice in one request
+            }
+        }
+        entries.push_front({bitmap.id, bitmap.nx, bitmap.ny, bytes, std::make_shared<const mtmd_image_preproc_out>(out)});
+        n_bytes += bytes;
+        while (n_bytes > max_bytes) {
+            n_bytes -= entries.back().bytes;
+            entries.pop_back();
+        }
+    }
+
+  private:
+    struct entry {
+        std::string id;
+        uint32_t nx, ny;
+        size_t bytes;
+        std::shared_ptr<const mtmd_image_preproc_out> out;
+    };
+    std::mutex mutex;
+    std::list<entry> entries;
+    size_t n_bytes = 0;
+};
+
 struct mtmd_context {
     // must outlive the subcontexts below
     mtmd_models models;
@@ -934,6 +1005,10 @@ struct mtmd_context {
         }
 
         ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
+        if (device != nullptr && mtmd_z6_mmproj_ram()) {
+            z6_dev = device; // everything else is as without a GPU, see z6_encode_image()
+            device = nullptr;
+        }
 
         mtmd_model_params model_params;
         model_params.image_min_tokens            = ctx_params.image_min_tokens;
@@ -945,6 +1020,9 @@ struct mtmd_context {
         ggml_backend_buffer_type_t buft = device
             ? ggml_backend_dev_buffer_type(device)
             : ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+        if (z6_dev != nullptr && !no_alloc && ggml_backend_dev_host_buffer_type(z6_dev) != nullptr) {
+            buft = ggml_backend_dev_host_buffer_type(z6_dev);
+        }
         models = mtmd_model_load(mmproj_fname, model_params, buft);
 
         // soprano and pocket-tts without voice cloning have no encoder
@@ -1041,6 +1119,47 @@ struct mtmd_context {
         if (ctx_a) {
             init_audio(ctx_params.warmup);
         }
+    }
+
+    const std::unique_ptr<z6_ready_images> z6_ready = z6_ready_images::from_env(); // Z6 (L92)
+
+    ggml_backend_dev_t z6_dev = nullptr; // Z6 (L90): the GPU of --mmproj-device, the first to try
+
+    // Z6 (L90): encode the images on a GPU with the weights in host memory
+    // the backends live for this call only; false if no GPU has room for the compute buffer, then the CPU does it
+    bool z6_encode_image(const mtmd_image_f32_batch & batch, std::vector<float> & out) {
+        if (z6_dev == nullptr) {
+            return false;
+        }
+        std::vector<std::pair<size_t, ggml_backend_dev_t>> devs;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (dev == z6_dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                size_t free  = 0;
+                size_t total = 0;
+                ggml_backend_dev_memory(dev, &free, &total);
+                devs.emplace_back(dev == z6_dev ? SIZE_MAX : free, dev);
+            }
+        }
+        std::sort(devs.rbegin(), devs.rend());
+        for (const auto & [free, dev] : devs) {
+            const int64_t t_start = ggml_time_us();
+            try {
+                const int n_threads_cpu = std::min(n_threads, 4); // for the few ops that stay there
+                mtmd_backends   bk(dev, n_threads_cpu, models.v->max_nodes, nullptr, nullptr);
+                mtmd_subcontext sctx(*models.v, bk, { MTMD_FLASH_ATTN_TYPE_AUTO, false });
+                if (sctx.encode_batch(n_threads_cpu, &batch, out)) {
+                    LOG_INF("%s: encoded on %s in %.0f ms, compute buffer %.0f MiB, weights in host memory\n", __func__,
+                            ggml_backend_dev_name(dev), (ggml_time_us() - t_start) / 1e3,
+                            ggml_backend_sched_get_buffer_size(bk.sched.get(), bk.backend) / 1048576.0);
+                    return true;
+                }
+            } catch (const std::exception & e) {
+                LOG_WRN("%s: %s: %s\n", __func__, ggml_backend_dev_name(dev), e.what());
+            }
+            LOG_WRN("%s: cannot encode on %s\n", __func__, ggml_backend_dev_name(dev));
+        }
+        return false;
     }
 
     void init_vision() {
@@ -2061,9 +2180,15 @@ struct mtmd_tokenizer {
                 img_u8.cpy_buf(bmp->get_ro_buf());
 
                 // preprocess image
-                mtmd_image_preproc_out tmp_preproc_out = bmp->is_video_frame()
+                mtmd_image_preproc_out tmp_preproc_out = bmp->z6_ready
+                    ? *bmp->z6_ready
+                    : bmp->is_video_frame()
                     ? ctx->image_preproc->preprocess_video_frame(img_u8)
                     : ctx->image_preproc->preprocess(img_u8);
+
+                if (ctx->z6_ready && !bmp->z6_ready && !bmp->is_video_frame() && !bmp->is_placeholder() && !bmp->id.empty()) {
+                    ctx->z6_ready->add(*bmp, tmp_preproc_out);
+                }
 
                 // move entries and grid dimensions to the "global" preproc_out
                 for (auto & entry : tmp_preproc_out.entries) {
@@ -2684,7 +2809,7 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
         return 0;
     }
 
-    bool ok = sctx->encode_batch(ctx->n_threads,
+    bool ok = ctx->z6_encode_image(image_tokens->batch_f32, out_embd) || sctx->encode_batch(ctx->n_threads,
         &image_tokens->batch_f32,
         out_embd);
 
@@ -5072,6 +5197,11 @@ const char * mtmd_get_marker(const mtmd_context * ctx) {
 //
 
 // mtmd_bitmap
+
+// Z6 (L92): for mtmd-helper.cpp
+mtmd_bitmap * mtmd_z6_ready_bitmap(const mtmd_context * ctx, const std::string & id) {
+    return ctx != nullptr && ctx->z6_ready ? ctx->z6_ready->find(id) : nullptr;
+}
 
 mtmd_bitmap * mtmd_bitmap_init(uint32_t nx,
                                uint32_t ny,
