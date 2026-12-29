@@ -41,6 +41,9 @@ set(LLAMA_CORE_SOURCES
     llama-sampler.cpp
     llama-vocab.cpp
     llama-vocab-regex.cpp
+    llama-z6-moe-cpu.cpp
+    llama-z6-draft.cpp
+    llama-z6-peer.cpp
     unicode-data.cpp
     unicode.cpp
 )
