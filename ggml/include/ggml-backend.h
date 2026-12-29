@@ -345,6 +345,14 @@ extern "C" {
     // `graph` is the compute graph of the split
     typedef bool (*ggml_backend_sched_copy_callback)(ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, struct ggml_cgraph * graph, void * user_data);
 
+    // Z6 (L9): callback che carica in anticipo tutto il peso host `src` nella copia `dst` di uno split che deve ancora partire
+    // `uploader` è un secondo backend sullo stesso device di `backend` (uno stream suo): le copie vanno accodate li'
+    // `graph` è il grafo dello split che leggerà `dst`. Se ritorna false lo split carica il peso come sempre
+    typedef bool (*ggml_backend_sched_z6_precarica_callback)(ggml_backend_t uploader, ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, struct ggml_cgraph * graph, void * user_data);
+
+    // Z6 (L38): callback before a split is computed, after its inputs have been copied: e.g. to launch the graph of another device that takes part in it
+    typedef void (*ggml_backend_sched_z6_split_callback)(ggml_backend_t backend, struct ggml_cgraph * graph, void * user_data);
+
     // Callback when the buffers reserved for a graph are not sufficient and have to be reserved again
     // it happens on the graph allocation path and costs a synchronization of the backends
     // `sched` is the scheduler
@@ -402,6 +410,12 @@ extern "C" {
 
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
+
+    // Z6 (L9): attiva solo con GGML_Z6_PRECARICA > 0
+    GGML_API void                 ggml_backend_sched_z6_set_precarica_callback(ggml_backend_sched_t sched, ggml_backend_sched_z6_precarica_callback callback, void * user_data);
+
+    // Z6 (L38)
+    GGML_API void                 ggml_backend_sched_z6_set_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_z6_split_callback callback, void * user_data);
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);

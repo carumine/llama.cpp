@@ -6,6 +6,7 @@
 #include "fusion.cuh"
 #include "fwht.cuh"
 #include "getrows.cuh"
+#include "internal-ops.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
@@ -458,6 +459,22 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
             (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
         return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+    }
+
+    // Z6 (L36): the same values in half of the bytes. The sums are in the same order as those of MMVF with the F32 weights, for more columns
+    // (up to MMVF_MAX_BATCH_SIZE) it takes the place of MMF, which rounds src1 to TF32
+    if (src0->type == GGML_TYPE_F32 && ne11 <= MMVF_MAX_BATCH_SIZE && ne12 == 1 && ne13 == 1 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        if (const void * data = ggml_cuda_internal_bf16_twin(ctx, src0)) {
+            ggml_tensor w = *src0;
+            w.type = GGML_TYPE_BF16;
+            w.data = const_cast<void *>(data);
+            for (size_t & nb : w.nb) {
+                nb /= 2;
+            }
+            ggml_cuda_mul_mat_vec_f(ctx, &w, src1, nullptr, dst);
+            return false;
+        }
     }
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;

@@ -7,6 +7,7 @@
 #include "common-math.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
+#include "internal-ops.cuh"
 #include "mma.cuh"
 
 #include <cstdint>
@@ -806,7 +807,12 @@ void launch_fattn(
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     int32_t n_kv_max = 0;
     size_t  n_lists  = 0;
-    if (use_sparse) {
+    const int32_t * picked = ggml_cuda_internal_pick_list(mask); // Z6 (L69): the mask tensor already holds the lists
+    if (picked) {
+        n_kv_max = ggml_get_op_params_i32(KQV, 4);
+        n_lists  = Q->ne[1];
+        GGML_ASSERT(use_sparse && ncols1 == 1 && mask->ne[1] == Q->ne[1] && mask->ne[3] == 1 && n_kv_max > 0 && n_kv_max <= K->ne[1]);
+    } else if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
         GGML_ASSERT(n_kv_max_query > 0);
@@ -819,7 +825,7 @@ void launch_fattn(
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
-    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
+    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : picked ? picked : use_sparse ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
@@ -1061,9 +1067,9 @@ void launch_fattn(
         (const float2 *) Q->data,
         (const char *) K_data,
         (const char *) V_data,
-        mask ? ((const half *) mask->data) : nullptr,
+        mask && !picked ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
-        KV_max.ptr,
+        picked ? (const int *) picked : KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,

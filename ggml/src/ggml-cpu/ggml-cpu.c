@@ -1730,6 +1730,54 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
+// Z6 (rimedio L8, 23/12/2026; corretto il 23/12 sera con rimedi/REVISIONE.md): GGML_Z6_MMID_ATTIVAZIONE cambia chi quantizza
+// src1 in mul_mat_id.
+//   assente o altro valore = codice di prima (ogni thread quantizza la sua fetta nel buffer comune, poi tutti leggono tutto)
+//   privata = ogni thread quantizza le righe di src1 che servono (id != -1) in una sua zona allineata a 64 byte e legge solo da li'
+//   una     = il thread 0 quantizza tutto src1 nel buffer comune (nessuna linea scritta da due thread)
+// E' un esperimento, non un rimedio con guadagno atteso (REVISIONE §2.6): privata toglie le letture ripetute dell'operando Q8_0
+// scritto da altri core, ma fa leggere a ogni thread tutto il f32 delle righe valide, che ha scritto un solo thread: da 2 a 3,4
+// volte piu' linee prese da un altro core per regione. Se il costo e' per linea trasferita, privata PERDE; se e' nelle letture
+// ripetute (il profilo del 23/12 dice 246 ns a giro del ciclo contro 13,5 a un socket), puo' vincere. Lo decide la misura.
+// Solo per src1 F32 o BF16 (come l'assert del codice di prima) e piccoli (al piu' 4 token e 256 KiB quantizzati: la generazione
+// e la bozza MTP); sopra, codice di prima.
+// Stesso risultato al bit [C, REVISIONE §1 punto 6]: la stessa from_float (quantize_row_q8_0 non ha stato fra un blocco e l'altro)
+// o la stessa conversione da BF16, sugli stessi blocchi interi di 32 valori.
+#define GGML_Z6_MMID_MAX_BYTES (256*1024)
+static int ggml_z6_mmid_modo(void) {
+    static atomic_int modo = -1;
+    int m = atomic_load_explicit(&modo, memory_order_relaxed);
+    if (m < 0) {
+        const char * v = getenv("GGML_Z6_MMID_ATTIVAZIONE");
+        m = (v && strcmp(v, "privata") == 0) ? 1 : (v && strcmp(v, "una") == 0) ? 2 : 0;
+        int atteso = -1;
+        if (atomic_compare_exchange_strong(&modo, &atteso, m) && m != 0) {
+            GGML_LOG_INFO("GGML_Z6_MMID_ATTIVAZIONE=%s: quantizzazione di src1 in mul_mat_id %s\n", v,
+                          m == 1 ? "privata per thread" : "fatta dal thread 0");
+        }
+        m = atomic_load_explicit(&modo, memory_order_relaxed);
+    }
+    return m;
+}
+// 0 = codice di prima; 1 o 2 = il modo, se questo nodo lo ammette (stessa risposta in ggml_graph_plan e nel calcolo)
+static int ggml_z6_mmid_modo_nodo(const struct ggml_tensor * src0, const struct ggml_tensor * src1) {
+    const int m = ggml_z6_mmid_modo();
+    if (m == 0) {
+        return 0;
+    }
+    const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
+    // al piu' 4 token (generazione e bozza MTP). Il percorso tiled legge params->wdata, che nel modo privata non si riempie, e nel
+    // modo privata si salta: non cambia nulla, perche' ggml_tiled_supported accetta solo pesi Q2_K..Q6_K e IQ* (MXFP4 esce subito,
+    // tiled.cpp:619-637) e il lotto minimo e' 8 righe per esperto (tiled.cpp:1206-1209), mentre qui un esperto ne ha al piu' 4
+    // [C, REVISIONE §3]
+    if (src1->type == vec_dot_type || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
+        src1->ne[3] != 1 || src1->ne[2] > 4 ||
+        ggml_row_size(vec_dot_type, ggml_nelements(src1)) > GGML_Z6_MMID_MAX_BYTES) {
+        return 0;
+    }
+    return m;
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1787,9 +1835,53 @@ static void ggml_compute_forward_mul_mat_id(
     // reservation is unconditional, the per expert eligibility is decided at dispatch time
     char * tiled_scratch = incr_ptr_aligned(&wdata_cur, ggml_tiled_wdata_size(nth, dst), 64);
 
+    // Z6 L8: zona privata di ogni thread per src1 quantizzato (solo con GGML_Z6_MMID_ATTIVAZIONE=privata)
+    const int z6_modo = ggml_z6_mmid_modo_nodo(src0, src1);
+    const size_t z6_passo = z6_modo == 1 ? GGML_PAD(ggml_row_size(vec_dot_type, ggml_nelements(src1)), 64) : 0;
+    char * z6_privata = z6_modo == 1 ? (char *) incr_ptr_aligned(&wdata_cur, nth*z6_passo, 64) + ith*z6_passo : NULL;
+
     GGML_ASSERT(params->wsize >= (size_t)((char *) wdata_cur - (char *) params->wdata));
 
-    if (src1->type != vec_dot_type) {
+    if (z6_modo == 1) {
+        // ogni thread quantizza per intero le righe (i11, i12) lette da almeno un esperto valido, nella sua zona;
+        // stesso indirizzamento del buffer comune ((i11 + i12*ne11)*row_size), quindi _one_chunk non cambia
+        const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
+        for (int64_t i12 = 0; i12 < ne12; ++i12) {
+            for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                bool serve = false;
+                for (int id = 0; id < n_ids && !serve; ++id) {
+                    const int32_t i02 = *(const int32_t *) ((const char *) ids->data + i12*ids->nb[1] + id*ids->nb[0]);
+                    serve = i02 != -1 && id % ne11 == i11;
+                }
+                if (!serve) {
+                    continue;
+                }
+                const void * src1_row  = (const char *) src1->data + i12*nb12 + i11*nb11;
+                void       * wdata_row = z6_privata + (i11 + i12*ne11)*nbw1;
+                if (src1->type == GGML_TYPE_BF16) {
+                    ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, ne10, vec_dot_type);
+                } else {
+                    from_float((const float *) src1_row, wdata_row, ne10);
+                }
+            }
+        }
+    } else if (z6_modo == 2) {
+        // il thread 0 quantizza tutto, riga per riga, come il codice di prima con nth = 1
+        if (ith == 0) {
+            const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
+            for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                for (int64_t i11 = 0; i11 < ne11; ++i11) {
+                    const void * src1_row  = (const char *) src1->data + i12*nb12 + i11*nb11;
+                    void       * wdata_row = (char *) params->wdata + (i11 + i12*ne11)*nbw1;
+                    if (src1->type == GGML_TYPE_BF16) {
+                        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, wdata_row, ne10, vec_dot_type);
+                    } else {
+                        from_float((const float *) src1_row, wdata_row, ne10);
+                    }
+                }
+            }
+        }
+    } else if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
 
         const size_t nbw0 = ggml_type_size(vec_dot_type);
@@ -1868,12 +1960,12 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         // tiled takes over if profitable for this expert (see tiled.h)
-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
+        if (z6_modo != 1 && ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
             continue;
         }
 
         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
-        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const void * wdata = z6_modo == 1 ? (const void *) z6_privata : (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
         const int64_t nr0 = ne01;
@@ -3112,6 +3204,10 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        // Z6 L8: zona privata di ogni thread (GGML_Z6_MMID_ATTIVAZIONE=privata), piu' l'allineamento a 64 byte
+                        if (ggml_z6_mmid_modo_nodo(src0, src1) == 1) {
+                            cur += 64 + (size_t) n_tasks * GGML_PAD(ggml_row_size(vec_dot_type, ggml_nelements(src1)), 64);
+                        }
                     } break;
                 case GGML_OP_OUT_PROD:
                     {

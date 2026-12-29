@@ -7,6 +7,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "internal-ops.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2739,6 +2740,11 @@ static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) 
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
     if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
         return nullptr;
+    }
+    if (type == GGML_TYPE_Q8_1) {
+        if (const void * rows = ggml_cuda_internal_hc_step_rows(src1)) { // Z6 (L43)
+            return rows;
+        }
     }
 
     const ggml_tensor * producer = ggml_cuda_convert_producer(src1);

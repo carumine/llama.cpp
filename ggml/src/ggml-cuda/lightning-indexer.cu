@@ -337,7 +337,7 @@ static __global__ void lightning_indexer_kernel_vec(
 // staged in half precision and the queries of every head in float, each thread owns KEYS_PER_THREAD
 // keys for one token, a warp shares its token so the query reads are broadcasts, and every key
 // element is widened once for all heads, so no dot product needs a cross thread reduction
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, int TOKENS_PER_BLOCK = LIGHTNING_INDEXER_TILE_TOKENS>
 static __global__ void lightning_indexer_kernel_tile(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -351,7 +351,6 @@ static __global__ void lightning_indexer_kernel_tile(
 
     GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
-    constexpr int TOKENS_PER_BLOCK  = LIGHTNING_INDEXER_TILE_TOKENS;
     constexpr int KEY_LANES         = THREADS_PER_BLOCK / TOKENS_PER_BLOCK;
     constexpr int KEYS_PER_THREAD   = K_VECS_PER_BLOCK / KEY_LANES;
     constexpr int N_EMBD_H2         = N_EMBD / 2;
@@ -506,6 +505,30 @@ static __global__ void lightning_indexer_kernel_tile(
             nem3                                                                            \
         );                                                                                  \
     } else
+
+// Z6 (L30): GGML_Z6_INDEXER_TESSERA=1 scores the batches of 1 to 4 tokens with the tile kernel too, with a tile as large as the batch: it reads
+// the keys once for all the tokens and it needs no reduction across threads, while the vector kernel reads the whole cache once for each token.
+// For 4 heads and F16 keys (NemoChonk). The sums are added in another order, so the scores change by rounding
+static bool ggml_cuda_z6_indexer_tile() {
+    static const bool on = [] {
+        const char * v = getenv("GGML_Z6_INDEXER_TESSERA");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return on;
+}
+
+#define LIGHTNING_INDEXER_SMALL_TILE(TOKENS, WARPS, K_VECS)                                                    \
+    lightning_indexer_kernel_tile<WARPS, K_VECS, 128, 4, GGML_TYPE_F16, TOKENS>                                \
+        <<<dim3((n_kv + (K_VECS) - 1)/(K_VECS), (n_batch + (TOKENS) - 1)/(TOKENS), n_stream), dim3(32, WARPS), \
+           0, ctx.stream()>>>(                                                                                 \
+        q_d, k_d, w_d, m_d, dst_d,                                                                             \
+        n_stream, n_batch, n_kv,                                                                               \
+        nb1, nb2, nb3,                                                                                         \
+        nbq1, nbq2, nbq3,                                                                                      \
+        nbk1, nbk2, nbk3,                                                                                      \
+        nbw1, nbw2, nbw3,                                                                                      \
+        nbm1, nbm2, nbm3,                                                                                      \
+        nem3)
 
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
@@ -690,6 +713,15 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_BF16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F32)
         GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 4 && n_batch <= 4 && k->type == GGML_TYPE_F16 && ggml_cuda_z6_indexer_tile()) {
+        // at least one key per thread and 48 KB of shared memory at most
+        if (n_batch == 1) {
+            LIGHTNING_INDEXER_SMALL_TILE(1, 4, 128);
+        } else if (n_batch == 2) {
+            LIGHTNING_INDEXER_SMALL_TILE(2, 8, 128);
+        } else {
+            LIGHTNING_INDEXER_SMALL_TILE(4, 8, 64);
+        }
     } else if (n_embd == 128 && n_head == 4) {
         // a batch smaller than a token tile, use vector kernel
         constexpr int K_VECS_PER_WARP = 8;

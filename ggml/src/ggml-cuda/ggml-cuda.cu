@@ -90,8 +90,17 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef __linux__
+#include <sched.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "ggml-backend-dl.h"
@@ -168,9 +177,146 @@ static bool ggml_cuda_pinned_memory_disabled() {
     return disabled;
 }
 
+// Z6 (L27): GGML_Z6_RAM_NODI=N puts the large host buffers on the NUMA nodes of this process by turns of N KiB, instead of page by page as with
+// numactl --interleave. If N is half of an expert, half of the rows of each expert are on each node (whatever the offset of the tensor), so that
+// the threads of a node can read those and not go through the link between the nodes (see llama_z6_moe_cpu_rows). 0 or unset: off
+#ifdef __linux__
+static std::mutex               z6_nodes_mutex;
+static std::map<void *, size_t> z6_nodes_buffers;
+
+static void * z6_nodes_malloc(size_t size) {
+    static const size_t chunk = (size_t) std::max(0, ggml_cuda_env_int("GGML_Z6_RAM_NODI", 0))*1024;
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    if (chunk == 0 || size < (256ull << 20)) {
+        return nullptr;
+    }
+    if (chunk % page != 0) {
+        GGML_LOG_WARN("%s: GGML_Z6_RAM_NODI is not a multiple of the page size, not used\n", __func__);
+        return nullptr;
+    }
+
+    // the CPUs of this process on each node, and the memory that the node can give without swap
+    cpu_set_t all;
+    if (sched_getaffinity(0, sizeof(all), &all) != 0) {
+        return nullptr;
+    }
+    std::vector<cpu_set_t> nodes;
+    for (int node = 0; node < 64; ++node) {
+        std::ifstream list("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist");
+        if (!list) {
+            break;
+        }
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        std::string range;
+        while (std::getline(list, range, ',')) {
+            int a = 0;
+            int b = 0;
+            const int n = sscanf(range.c_str(), "%d-%d", &a, &b);
+            for (int i = a; n > 0 && i <= (n == 2 ? b : a) && i < CPU_SETSIZE; ++i) {
+                if (CPU_ISSET(i, &all)) {
+                    CPU_SET(i, &set);
+                }
+            }
+        }
+        if (CPU_COUNT(&set) == 0) {
+            return nullptr;
+        }
+        std::ifstream mem("/sys/devices/system/node/node" + std::to_string(node) + "/meminfo");
+        std::string line;
+        size_t avail = 0;
+        while (std::getline(mem, line)) {
+            size_t kib = 0;
+            for (const char * key : { "MemFree:", "Active(file):", "Inactive(file):" }) {
+                const size_t pos = line.find(key);
+                if (pos != std::string::npos && (pos == 0 || line[pos - 1] == ' ') && sscanf(line.c_str() + pos + strlen(key), "%zu", &kib) == 1) {
+                    avail += kib*1024;
+                }
+            }
+        }
+        if (avail < size/2 + (6ull << 30)) {
+            GGML_LOG_WARN("%s: node %d has only %zu MiB available, GGML_Z6_RAM_NODI not used\n", __func__, node, avail >> 20);
+            return nullptr;
+        }
+        nodes.push_back(set);
+    }
+    if (nodes.size() < 2) {
+        return nullptr;
+    }
+
+    const size_t bytes = (size + page - 1)/page*page;
+    uint8_t * ptr = (uint8_t *) mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED) {
+        return nullptr;
+    }
+    madvise(ptr, bytes, MADV_NOHUGEPAGE);
+
+    // the first write of a page takes it from the node of the policy of the thread that writes it
+    std::vector<std::thread> threads;
+    std::atomic<bool> ok{true};
+    const size_t n_per_node = 8;
+    for (size_t node = 0; node < nodes.size(); ++node) {
+        for (size_t t = 0; t < n_per_node; ++t) {
+            threads.emplace_back([&, node, t] {
+                sched_setaffinity(0, sizeof(cpu_set_t), &nodes[node]);
+                const unsigned long mask = 1ul << node;
+                if (syscall(SYS_set_mempolicy, 2l /* MPOL_BIND */, &mask, 64ul) != 0) {
+                    ok = false;
+                    return;
+                }
+                for (size_t c = node + t*nodes.size(); c*chunk < bytes; c += n_per_node*nodes.size()) {
+                    for (size_t i = c*chunk; i < std::min((c + 1)*chunk, bytes); i += page) {
+                        ptr[i] = 0;
+                    }
+                }
+            });
+        }
+    }
+    for (auto & t : threads) {
+        t.join();
+    }
+
+    if (!ok || cudaHostRegister(ptr, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+        (void) cudaGetLastError();
+        munmap(ptr, bytes);
+        GGML_LOG_WARN("%s: failed to place or to pin %.2f MiB, GGML_Z6_RAM_NODI not used\n", __func__, size/1024.0/1024.0);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(z6_nodes_mutex);
+    z6_nodes_buffers[ptr] = bytes;
+    GGML_LOG_INFO("%s: %.2f MiB on %zu nodes, %zu KiB by turns\n", __func__, size/1024.0/1024.0, nodes.size(), chunk/1024);
+    return ptr;
+}
+
+// true if ptr came from z6_nodes_malloc
+static bool z6_nodes_free(void * ptr) {
+    std::lock_guard<std::mutex> lock(z6_nodes_mutex);
+    const auto it = z6_nodes_buffers.find(ptr);
+    if (it == z6_nodes_buffers.end()) {
+        return false;
+    }
+    CUDA_CHECK(cudaHostUnregister(ptr));
+    munmap(ptr, it->second);
+    z6_nodes_buffers.erase(it);
+    return true;
+}
+#else
+static void * z6_nodes_malloc(size_t) {
+    return nullptr;
+}
+
+static bool z6_nodes_free(void *) {
+    return false;
+}
+#endif
+
 static void * ggml_cuda_host_malloc(size_t size) {
     if (ggml_cuda_pinned_memory_disabled()) {
         return nullptr;
+    }
+
+    if (void * res = z6_nodes_malloc(size)) {
+        return res;
     }
 
     void * ptr = nullptr;
@@ -1909,6 +2055,9 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    if (z6_nodes_free(buffer->context)) {
+        return;
+    }
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -2456,6 +2605,8 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
+    ggml_cuda_internal_async_idle(*cuda_ctx);
+
     GGML_UNUSED(backend);
 }
 
@@ -2887,6 +3038,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // the chunks were launched during capture, otherwise launch them here
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+            ggml_cuda_internal_async_serve_pending(*cuda_ctx); // Z6 (L21)
         }
 #else
         GGML_UNUSED(graph_key);
@@ -2916,6 +3068,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    ggml_cuda_internal_async_begin(*cuda_ctx);
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -4163,6 +4317,7 @@ static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_bac
 
 static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
+    ggml_cuda_internal_async_serve_event((cudaEvent_t)event->context);
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
 

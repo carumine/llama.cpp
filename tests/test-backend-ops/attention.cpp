@@ -2107,6 +2107,21 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // Z6 (L30): the batches of a few tokens and 4 heads (NemoChonk), see GGML_Z6_INDEXER_TESSERA
+    for (int kv : { 1, 65, 127, 256, 8448 }) {
+        for (int bs : { 1, 2, 3, 4, 5 }) {
+            for (int ns : { 1, 2 }) {
+                test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, ns, 1, GGML_TYPE_F16));
+            }
+        }
+    }
+    // Z6 (L29): the sparse attention of the same model, 16 query heads for one K/V head
+    for (int kv : { 8192, 33024 }) {
+        for (int bs : { 1, 2, 3, 4, 64 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {16, 1}, kv, bs, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
+        }
+    }
+
     // Token and key tails of the vector (batch < 8) and XMX indexer kernels; 129 tokens span two work-groups.
     for (int kv : { 255, 4097 }) {
         for (int bs : { 1, 7, 8, 33, 129 }) {
@@ -2186,6 +2201,16 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 2048));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 0));
+    }
+
+    // Z6 (L29, L30): NemoChonk, 16 query heads for one K/V head and an indexer of 4 heads that leaves 2048 cells visible
+    for (int64_t kv : {33024, 163840}) {
+        for (int64_t nb : {1, 2, 3, 4, 1024}) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, nb, 1, 1, GGML_TYPE_F16));
+            for (int64_t n_kv_max : {0, 2048}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, n_kv_max));
+            }
+        }
     }
 
     // qwen4exp QSA flash attention over K/V row lists. A token's list holds 512 pools of 4 cells and a 3-cell tail,

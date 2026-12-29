@@ -1188,6 +1188,9 @@ static bool ggml_is_view_op(enum ggml_op op) {
 #define GGML_SCHED_MAX_COPIES 4
 #endif
 
+// Z6 (L9): massimo di copie di pesi host vive insieme su un backend
+#define GGML_SCHED_Z6_PRE_MAX 4
+
 struct ggml_backend_sched_split_input {
     struct ggml_tensor * tensor;
     struct ggml_tensor * copy; // copy of tensor when n_copies == 1, a host weight can have a copy in each split
@@ -1204,6 +1207,10 @@ struct ggml_backend_sched_split {
     int inputs_capacity;
     // graph view of this split
     struct ggml_cgraph graph;
+    // Z6 (L9): caricamento anticipato dei pesi host di questo split
+    int z6_pre_inizio; // split all'inizio del quale parte il caricamento (e la vita della copia), -1 se nessuno
+    int z6_pre_input;  // indice dell'ingresso caricato in anticipo
+    int z6_pre_ev;     // evento di fine caricamento, -1 se non è partito in questo calcolo
 };
 
 struct ggml_backend_sched {
@@ -1256,6 +1263,9 @@ struct ggml_backend_sched {
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
 
+    ggml_backend_sched_z6_split_callback callback_z6_split; // Z6 (L38)
+    void * callback_z6_split_user_data;
+
     char * context_buffer;
     size_t context_buffer_size;
 
@@ -1283,6 +1293,24 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // Z6 (L6): evento registrato dopo le copie asincrone da host di uno split, uno per backend, creato al primo uso (NULL se il
+    // backend non ha eventi), e l'evento da aspettare prima che l'host possa riscrivere la memoria letta (NULL se nessuno)
+    ggml_backend_event_t z6_letture_events[GGML_SCHED_MAX_BACKENDS];
+    bool                 z6_letture_tried [GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_event_t z6_letture_pendenti;
+
+    // Z6 (L9): caricamento anticipato dei pesi host, vedi ggml_backend_sched_z6_pre_piano
+    int                  z6_pre_n;   // copie vive insieme per backend, 0 = spento
+    int                  z6_pre_min; // token minimi dell'ubatch
+    bool                 z6_pre_tried   [GGML_SCHED_MAX_BACKENDS];
+    ggml_backend_t       z6_pre_uploader[GGML_SCHED_MAX_BACKENDS]; // secondo backend (stream) sullo stesso device, creato al primo uso
+    ggml_backend_event_t z6_pre_prima   [GGML_SCHED_MAX_BACKENDS]; // il lavoro già accodato sul backend quando parte il caricamento
+    ggml_backend_event_t z6_pre_fine    [GGML_SCHED_MAX_BACKENDS][GGML_SCHED_Z6_PRE_MAX + 1];
+    int                  z6_pre_next    [GGML_SCHED_MAX_BACKENDS];
+    int64_t              z6_pre_fatti;
+    ggml_backend_sched_z6_precarica_callback callback_z6_pre;
+    void *               callback_z6_pre_user_data;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -1324,6 +1352,48 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
     return buf != NULL &&
         ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         ggml_backend_buffer_is_host(buf);
+}
+
+// Z6: con GGML_Z6_OFFLOAD_ATTIVAZIONI=1 un op con un peso in RAM va sul backend su cui stanno già le sue
+// attivazioni, non sul primo backend che accetta l'offload: così ogni livello carica i propri esperti sulla
+// propria GPU e può leggerli dalla propria cache MoE. Spenta (assente, vuota o 0) il percorso è quello di prima.
+// Letta una volta sola, come ggml_cuda_env_int: lo scheduler la interroga per ogni op con peso in RAM.
+static bool ggml_backend_sched_z6_offload_attivazioni(void) {
+    static const bool attivo = [] {
+        const char * v = getenv("GGML_Z6_OFFLOAD_ATTIVAZIONI");
+        return v != NULL && atoi(v) != 0;
+    }();
+    return attivo;
+}
+
+// Z6: il backend (non CPU) su cui stanno già le attivazioni di un tensore: il suo backend se nel passo 1 ne ha
+// già uno (gli op con pesi sul device), altrimenti si risale la vista o i src, perché gli op senza pesi nel
+// passo 1 sono ancora a -1 e l'ancora è il primo op con un peso sul device a monte (es. il MUL_MAT prima del
+// MUL_MAT_ID). I pesi in RAM non contano: sono proprio quelli da spostare. Sola lettura della tabella
+// (ggml_hash_find, nessun inserimento): i src precedono il nodo in ordine topologico e sono già inseriti.
+// -1 se non si trova nulla o se le attivazioni stanno sulla CPU (nessuna preferenza: vale il ripiego).
+static int ggml_backend_sched_z6_backend_attivazioni(ggml_backend_sched_t sched, const struct ggml_tensor * t, int cpu_id, int depth) {
+    // profondità 16: basta per le catene senza pesi fra due MUL_MAT_ID (scale, tanh, relu, sqr, mul, add...)
+    if (t == NULL || depth > 16 || ggml_backend_sched_is_host_weight(t)) {
+        return -1;
+    }
+    const size_t id = ggml_hash_find(&sched->hash_set, t);
+    if (id != GGML_HASHSET_FULL && ggml_bitset_get(sched->hash_set.used, id)) {
+        const int b = sched->hv_tensor_backend_ids[id];
+        if (b != -1) {
+            return b != cpu_id ? b : -1;
+        }
+    }
+    if (t->view_src != NULL) {
+        return ggml_backend_sched_z6_backend_attivazioni(sched, t->view_src, cpu_id, depth + 1);
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        const int b = ggml_backend_sched_z6_backend_attivazioni(sched, t->src[i], cpu_id, depth + 1);
+        if (b != -1) {
+            return b;
+        }
+    }
+    return -1;
 }
 
 static void ggml_backend_sched_graph_inputs_grow(ggml_backend_sched_t sched) {
@@ -1434,6 +1504,18 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
                 // check if a backend with higher prio wants to offload the op
                 if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
+                    // Z6: prima il backend delle attivazioni (stessi controlli del ripiego, così la soglia di
+                    // batch dell'offload vale anche qui), poi il ciclo di sempre. Il backend viene dalla tabella,
+                    // nessun indice fisso: con N GPU vale per ciascuna. Con una GPU sola la scelta coincide.
+                    if (ggml_backend_sched_z6_offload_attivazioni()) {
+                        for (int j = 0; j < GGML_MAX_SRC; j++) {
+                            const int b = ggml_backend_sched_z6_backend_attivazioni(sched, tensor->src[j], src_backend_id, 0);
+                            if (b != -1 && ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
+                                SET_CAUSE(tensor, "1.offa");
+                                return b;
+                            }
+                        }
+                    }
                     for (int b = 0; b < src_backend_id; b++) {
                         if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
                             SET_CAUSE(tensor, "1.off");
@@ -1528,6 +1610,46 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
     if (ggml_backend_supports_op(sched->backends[cur_backend_id], node)) {
         *node_backend_id = cur_backend_id;
         SET_CAUSE(node, "2.sup");
+    }
+}
+
+// Z6 (L9): quali split caricano in anticipo i loro esperti e da dove. Il caricamento di uno split parte appena finisce l'N-esimo split
+// precedente con pesi host sullo stesso backend (N = GGML_Z6_PRECARICA), quindi al più N copie sono vive insieme per backend: con i
+// livelli alternati fra le GPU ognuna riceve il livello dopo mentre l'altra calcola. Vale solo da z6_pre_min token in su: li' un ubatch
+// usa quasi tutti gli esperti e non serve aspettare gli id. Nessun indice di GPU fisso.
+static void ggml_backend_sched_z6_pre_piano(ggml_backend_sched_t sched) {
+    int storia[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_Z6_PRE_MAX];
+    int n     [GGML_SCHED_MAX_BACKENDS] = { 0 };
+    const int N = sched->z6_pre_n;
+    for (int i = 0; i < sched->n_splits; i++) {
+        struct ggml_backend_sched_split * split = &sched->splits[i];
+        split->z6_pre_inizio = -1;
+        split->z6_pre_input  = -1;
+        split->z6_pre_ev     = -1;
+        if (N <= 0 || sched->callback_z6_pre == NULL || split->graph.n_nodes == 0) {
+            continue;
+        }
+        const struct ggml_tensor * node = split->graph.nodes[0];
+        if (node->op != GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        int input = -1;
+        for (int j = 0; j < split->n_inputs && input < 0; j++) {
+            const struct ggml_backend_sched_split_input * in = &split->inputs[j];
+            if (in->is_split_copy && in->copy == node->src[0] && ggml_backend_sched_is_host_weight(in->tensor)) {
+                input = j;
+            }
+        }
+        if (input < 0) {
+            continue;
+        }
+        const int b = split->backend_id;
+        if (node->src[2]->ne[1] >= sched->z6_pre_min) {
+            split->z6_pre_inizio = n[b] >= N ? storia[b][n[b] % N] + 1 : 0;
+            split->z6_pre_input  = input;
+        }
+        storia[b][n[b] % N] = i;
+        n[b]++;
     }
 }
 
@@ -1774,6 +1896,39 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         GGML_ASSERT(*cur_backend_id != -1);
     }
 
+    // Z6 (L26): GGML_Z6_TAGLIO_CUSTOM=1 ends a split right after the last node that a custom op of another backend reads, if the split has more
+    // nodes before the op: the inputs of the op are copied before those nodes (see ggml_backend_sched_prefetch_inputs), which the device computes
+    // while the CPU computes the op
+    std::vector<char> z6_cut;
+    static const bool z6_cut_custom = getenv("GGML_Z6_TAGLIO_CUSTOM") != NULL && atoi(getenv("GGML_Z6_TAGLIO_CUSTOM")) != 0;
+    if (z6_cut_custom) {
+        z6_cut.assign(graph->n_nodes, 0);
+        for (int i = 0; i < graph->n_nodes; i++) {
+            struct ggml_tensor * node = graph->nodes[i];
+            if (node->op != GGML_OP_CUSTOM || tensor_backend_id(node) != sched->n_backends - 1) {
+                continue;
+            }
+            int last = -1;
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                const struct ggml_tensor * src = node->src[j];
+                if (src == NULL || src->op == GGML_OP_NONE) {
+                    continue;
+                }
+                for (int k = i - 1; k > last; k--) {
+                    if (graph->nodes[k] == src || graph->nodes[k] == src->view_src) {
+                        last = k;
+                    }
+                }
+            }
+            for (int k = last + 1; last >= 0 && k < i; k++) {
+                if (!ggml_is_view_op(graph->nodes[k]->op)) {
+                    z6_cut[k] = 1;
+                    break;
+                }
+            }
+        }
+    }
+
     // pass 5: split graph, find tensors that need to be copied
     {
         int i_split = 0;
@@ -1804,7 +1959,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
             // check if we should start a new split based on the sources of the current node
             // this also applies to a split without inputs, e.g. one that follows a split that only writes to a host buffer
-            bool need_new_split = false;
+            bool need_new_split = split_has_nodes && !z6_cut.empty() && z6_cut[i];
             if (node_backend_id == cur_backend_id && split_has_nodes) {
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     struct ggml_tensor * src = node->src[j];
@@ -2010,6 +2165,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
     }
 
+    // Z6 (L9): prima di graph_copy, che alloca le copie caricate in anticipo dall'inizio del loro caricamento
+    ggml_backend_sched_z6_pre_piano(sched);
+
     const auto & alloc_deps = opt_state.alloc_deps;
 
     // each dep is added to graph_copy as a GGML_OP_NONE node with the kept tensors as srcs
@@ -2053,6 +2211,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
 
+        // Z6 (L9): le copie il cui caricamento parte in questo split si allocano qui, prima delle dipendenze dei suoi ingressi: cosi'
+        // non prendono la memoria di un tensore che le copie degli ingressi di questo split stanno ancora leggendo
+        for (int t = i; t < sched->n_splits; t++) {
+            if (sched->splits[t].z6_pre_inizio == i) {
+                assert(graph_copy->size > graph_copy->n_nodes);
+                sched->node_backend_ids[graph_copy->n_nodes] = sched->splits[t].backend_id;
+                graph_copy->nodes[graph_copy->n_nodes++] = sched->splits[t].inputs[sched->splits[t].z6_pre_input].copy;
+            }
+        }
+
         // add inputs to the graph copy so that they are allocated by ggml-alloc at the start of the split
         for (int j = 0; j < split->n_inputs; j++) {
             assert(graph_copy->size > (graph_copy->n_nodes + 1));
@@ -2066,6 +2234,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             input_dep->src[0] = input;
             sched->node_backend_ids[graph_copy->n_nodes] = sched->hv_tensor_backend_ids[input_id];
             graph_copy->nodes[graph_copy->n_nodes++] = input_dep;
+
+            if (split->z6_pre_inizio >= 0 && split->z6_pre_input == j) {
+                continue; // Z6 (L9): già allocata all'inizio del caricamento
+            }
 
             // add a dependency to the input copy so that it is allocated at the start of the split
             sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
@@ -2248,6 +2420,50 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
+// Z6 (L6): con GGML_Z6_SYNC_LEGGERA=1, quando uno split copia ingressi dalla memoria host in modo asincrono (il risultato della
+// parte CPU degli esperti verso la GPU), lo scheduler registra un evento dopo le copie e lancia subito lo split, invece di
+// aspettare tutto lo stream (caricamenti della cache MoE e grafo degli esperti compresi). La memoria letta dalle copie (pinned:
+// il DMA la legge quando la copia arriva in testa allo stream) l'host la può riscrivere solo dopo, quindi l'evento si aspetta
+// prima di ogni punto in cui può farlo: inizio dello split dopo, prefetch, pesi host, ritorno. Su ogni stream l'ordine delle
+// operazioni resta quello di prima. Spenta (assente, vuota o 0) il percorso è quello di prima. Letta una volta sola.
+static bool ggml_backend_sched_z6_sync_leggera(void) {
+    static const bool attivo = [] {
+        const char * v = getenv("GGML_Z6_SYNC_LEGGERA");
+        return v != NULL && atoi(v) != 0;
+    }();
+    return attivo;
+}
+
+// Z6 (L6): aspetta che le copie da host registrate abbiano letto la memoria; nulla se non ce ne sono (sempre, a variabile spenta)
+static void ggml_backend_sched_z6_attendi_letture(ggml_backend_sched_t sched) {
+    if (sched->z6_letture_pendenti != NULL) {
+        ggml_backend_event_synchronize(sched->z6_letture_pendenti);
+        sched->z6_letture_pendenti = NULL;
+    }
+}
+
+// Z6 (L6): un evento sullo split backend al posto della sincronizzazione dopo le copie asincrone da host. false se non si può
+// (variabile spenta, callback_eval, backend senza eventi): allora il chiamante sincronizza come prima
+static bool ggml_backend_sched_z6_registra_letture(ggml_backend_sched_t sched, int backend_id) {
+    // con callback_eval lo scheduler sincronizza comunque a ogni vista e passa i tensori all'utente: niente da guadagnare
+    if (!ggml_backend_sched_z6_sync_leggera() || sched->callback_eval != NULL) {
+        return false;
+    }
+    ggml_backend_t backend = sched->backends[backend_id];
+    if (!sched->z6_letture_tried[backend_id]) {
+        sched->z6_letture_tried[backend_id]  = true;
+        sched->z6_letture_events[backend_id] = backend->iface.event_record != NULL ? ggml_backend_event_new(backend->device) : NULL;
+    }
+    if (sched->z6_letture_events[backend_id] == NULL) {
+        return false;
+    }
+    // al più un evento in sospeso: quello dello split prima è già stato aspettato all'inizio di questo
+    ggml_backend_sched_z6_attendi_letture(sched);
+    ggml_backend_event_record(sched->z6_letture_events[backend_id], backend);
+    sched->z6_letture_pendenti = sched->z6_letture_events[backend_id];
+    return true;
+}
+
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
     const int split_backend_id = split->backend_id;
@@ -2362,6 +2578,8 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
             return;
         }
 
+        // Z6 (L6): questa copia scrive memoria host che le copie appena accodate dallo split possono ancora leggere
+        ggml_backend_sched_z6_attendi_letture(sched);
         ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
         sched->prefetched[sched->n_prefetched++] = input;
     }
@@ -2373,9 +2591,89 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// Z6 (L9): il secondo backend e gli eventi di un backend, creati al primo uso. false se il device non li ha
+static bool ggml_backend_sched_z6_pre_pronto(ggml_backend_sched_t sched, int b) {
+    if (!sched->z6_pre_tried[b]) {
+        sched->z6_pre_tried[b] = true;
+        ggml_backend_t     backend = sched->backends[b];
+        ggml_backend_dev_t dev     = ggml_backend_get_device(backend);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_is_meta(backend) ||
+            backend->iface.set_tensor_async == NULL || backend->iface.event_record == NULL || backend->iface.event_wait == NULL) {
+            return false;
+        }
+        bool ok = (sched->z6_pre_prima[b] = ggml_backend_event_new(dev)) != NULL;
+        for (int i = 0; i <= sched->z6_pre_n && ok; i++) {
+            ok = (sched->z6_pre_fine[b][i] = ggml_backend_event_new(dev)) != NULL;
+        }
+        if (ok) {
+            sched->z6_pre_uploader[b] = ggml_backend_dev_init(dev, NULL);
+        }
+    }
+    return sched->z6_pre_uploader[b] != NULL;
+}
+
+// Z6 (L9): accoda i caricamenti che partono in questo split. Vanno chiamati dopo le copie dei suoi ingressi: l'evento «prima» copre
+// tutto il lavoro già accodato sul backend di arrivo, cioè ogni uso della memoria che la copia riprende
+static void ggml_backend_sched_z6_pre_lancia(ggml_backend_sched_t sched, int split_id) {
+    if (sched->z6_pre_n <= 0 || sched->callback_z6_pre == NULL || sched->callback_eval != NULL) {
+        return;
+    }
+    for (int t = split_id; t < sched->n_splits; t++) {
+        struct ggml_backend_sched_split * s = &sched->splits[t];
+        if (s->z6_pre_inizio != split_id) {
+            continue;
+        }
+        const int b = s->backend_id;
+        struct ggml_backend_sched_split_input * in = &s->inputs[s->z6_pre_input];
+        if (!in->requires_copy || in->copy->buffer == NULL || !ggml_backend_sched_z6_pre_pronto(sched, b)) {
+            continue;
+        }
+        ggml_backend_t uploader = sched->z6_pre_uploader[b];
+        ggml_backend_event_record(sched->z6_pre_prima[b], sched->backends[b]);
+        ggml_backend_event_wait(uploader, sched->z6_pre_prima[b]);
+        if (!sched->callback_z6_pre(uploader, sched->backends[b], in->tensor, in->copy, &s->graph, sched->callback_z6_pre_user_data)) {
+            continue;
+        }
+        const int e = sched->z6_pre_next[b];
+        sched->z6_pre_next[b] = (e + 1) % (sched->z6_pre_n + 1);
+        ggml_backend_event_record(sched->z6_pre_fine[b][e], uploader);
+        s->z6_pre_ev = e;
+        sched->z6_pre_fatti++;
+    }
+}
+
+// Z6 (L9): solo per i ritorni con errore: a calcolo riuscito ogni caricamento è stato aspettato dallo stream del suo split
+static void ggml_backend_sched_z6_pre_sincronizza(ggml_backend_sched_t sched) {
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->z6_pre_uploader[b] != NULL) {
+            ggml_backend_synchronize(sched->z6_pre_uploader[b]);
+        }
+    }
+}
+
+// Z6 (L22): GGML_Z6_HOST_PRIMA=1 copies the inputs of a split that come from the host before the ones that come from other devices.
+// In the order of the graph, the copy from the device before it is queued first, and the synchronization for the host inputs then waits for
+// everything that this device still computes: the split is only launched when the device before it is done, and the GPU is idle for the
+// whole launch. The copies are independent of each other, so their order does not change the result
+static bool ggml_backend_sched_z6_host_prima(void) {
+    static const bool on = [] {
+        const char * env = getenv("GGML_Z6_HOST_PRIMA");
+        return env != NULL && strcmp(env, "1") == 0;
+    }();
+    return on;
+}
+
+static bool ggml_backend_sched_z6_da_host(ggml_backend_sched_t sched, struct ggml_tensor * input) {
+    return ggml_backend_dev_type(ggml_backend_get_device(ggml_backend_sched_get_tensor_backend(sched, input))) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
+
+    for (int i = 0; i < sched->n_splits; i++) {
+        splits[i].z6_pre_ev = -1; // Z6 (L9)
+    }
 
     int prev_backend_id = -1;
 
@@ -2383,6 +2681,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        // Z6 (L6): le copie da host dello split prima devono aver letto la memoria prima che questo split la possa riscrivere
+        ggml_backend_sched_z6_attendi_letture(sched);
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2396,30 +2697,53 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
-        bool host_read_pending = false;
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id].tensor;
-            if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+        // Z6 (L22): two passes with the variable, the host inputs and their synchronization first, one pass over all the inputs without it
+        const int n_passes = ggml_backend_sched_z6_host_prima() ? 2 : 1;
+        for (int pass = 0; pass < n_passes; pass++) {
+            bool host_read_pending = false;
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id].tensor;
+                if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                    if (n_passes == 2 && ggml_backend_sched_z6_da_host(sched, input) != (pass == 0)) {
+                        continue;
+                    }
+                    host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+                }
             }
-        }
-        // the host data of async copies can be overwritten by later splits or by the user after this function returns
-        if (host_read_pending) {
-            ggml_backend_synchronize(split_backend);
+            // the host data of async copies can be overwritten by later splits or by the user after this function returns
+            if (host_read_pending) {
+                // Z6 (L6): a variabile accesa un evento al posto della sincronizzazione, aspettato prima delle scritture dell'host
+                if (!ggml_backend_sched_z6_registra_letture(sched, split_backend_id)) {
+                    ggml_backend_synchronize(split_backend);
+                }
+            }
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
+        ggml_backend_sched_z6_pre_lancia(sched, split_id);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+            if (split->z6_pre_ev >= 0 && split->z6_pre_input == input_id) {
+                // Z6 (L9): il peso è già caricato o in arrivo sull'altro stream: aspetta la GPU, non l'host
+                ggml_backend_event_wait(split_backend, sched->z6_pre_fine[split_backend_id][split->z6_pre_ev]);
+                continue;
+            }
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                // Z6 (L6): la callback della cache MoE scrive memoria host e accoda caricamenti: prima le letture in sospeso
+                ggml_backend_sched_z6_attendi_letture(sched);
                 ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }
 
         if (!sched->callback_eval) {
+            if (sched->callback_z6_split) {
+                sched->callback_z6_split(split_backend, &split->graph, sched->callback_z6_split_user_data); // Z6 (L38)
+            }
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
+                ggml_backend_sched_z6_attendi_letture(sched); // Z6 (L6): nessuna lettura host in sospeso al ritorno
+                ggml_backend_sched_z6_pre_sincronizza(sched); // Z6 (L9)
                 return ec;
             }
         } else {
@@ -2442,6 +2766,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                 if (ec != GGML_STATUS_SUCCESS) {
+                    ggml_backend_sched_z6_attendi_letture(sched); // Z6 (L6): nessuna lettura host in sospeso al ritorno
+                ggml_backend_sched_z6_pre_sincronizza(sched); // Z6 (L9)
                     return ec;
                 }
 
@@ -2463,6 +2789,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         prev_backend_id = split_backend_id;
     }
+
+    // Z6 (L6): al ritorno lo stato è quello di prima: nessuna lettura host in sospeso, l'utente può riscrivere gli ingressi
+    ggml_backend_sched_z6_attendi_letture(sched);
 
     return GGML_STATUS_SUCCESS;
 }
@@ -2548,6 +2877,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
 
+    // Z6: una riga nel log solo se accesa, per provare che la variabile è arrivata al processo
+    if (ggml_backend_sched_z6_offload_attivazioni()) {
+        GGML_LOG_INFO("%s: GGML_Z6_OFFLOAD_ATTIVAZIONI=1: gli op con pesi in RAM vanno sul backend delle attivazioni\n", __func__);
+    }
+
     sched->debug_realloc = 0;
 #ifdef GGML_SCHED_NO_REALLOC
     sched->debug_realloc = 1;
@@ -2589,6 +2923,22 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
 
+    // Z6 (L9): GGML_Z6_PRECARICA = copie di pesi host vive insieme per GPU (0 o assente = spento), GGML_Z6_PRECARICA_MIN = token minimi
+    {
+        const char * v = getenv("GGML_Z6_PRECARICA");
+        const char * m = getenv("GGML_Z6_PRECARICA_MIN");
+        sched->z6_pre_n   = sched->n_copies == 1 && v != NULL ? std::min(std::max(atoi(v), 0), GGML_SCHED_Z6_PRE_MAX) : 0;
+        sched->z6_pre_min = m != NULL && atoi(m) > 0 ? atoi(m) : 512;
+        if (sched->z6_pre_n > 0) {
+            GGML_LOG_INFO("%s: GGML_Z6_PRECARICA=%d: esperti caricati in anticipo su uno stream separato, da %d token\n", __func__, sched->z6_pre_n, sched->z6_pre_min);
+        }
+    }
+
+    // Z6 (L6): una riga nel log solo se accesa, per provare che la variabile è arrivata al processo
+    if (ggml_backend_sched_z6_sync_leggera()) {
+        GGML_LOG_INFO("%s: GGML_Z6_SYNC_LEGGERA=1: dopo le copie asincrone da host un evento al posto della sincronizzazione dello stream\n", __func__);
+    }
+
     ggml_backend_sched_reset(sched);
 
     return sched;
@@ -2598,11 +2948,24 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    if (sched->z6_pre_n > 0) {
+        GGML_LOG_INFO("%s: GGML_Z6_PRECARICA: %lld pesi caricati in anticipo\n", __func__, (long long) sched->z6_pre_fatti);
+    }
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
+        ggml_backend_event_free(sched->z6_letture_events[b]); // Z6 (L6): NULL se mai creato
+        // Z6 (L9): NULL se mai creati
+        if (sched->z6_pre_uploader[b] != NULL) {
+            ggml_backend_synchronize(sched->z6_pre_uploader[b]);
+            ggml_backend_free(sched->z6_pre_uploader[b]);
+        }
+        ggml_backend_event_free(sched->z6_pre_prima[b]);
+        for (int i = 0; i <= GGML_SCHED_Z6_PRE_MAX; i++) {
+            ggml_backend_event_free(sched->z6_pre_fine[b][i]);
+        }
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
@@ -2760,6 +3123,18 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+void ggml_backend_sched_z6_set_precarica_callback(ggml_backend_sched_t sched, ggml_backend_sched_z6_precarica_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_z6_pre = callback;
+    sched->callback_z6_pre_user_data = user_data;
+}
+
+void ggml_backend_sched_z6_set_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_z6_split_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_z6_split = callback;
+    sched->callback_z6_split_user_data = user_data;
 }
 
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {

@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -29,10 +30,25 @@ struct ggml_cuda_internal_async {
         void (*fn)(void *);
         void * user;
         std::atomic<int64_t> n_served{0};
+        std::chrono::steady_clock::time_point t_post, t_end; // Z6: GGML_Z6_HOST_TEMPI=1
     };
     std::vector<std::unique_ptr<host_request>>      requests; // of all the host calls of the context, the captured graphs keep them
     std::atomic<host_request *>                     pending{nullptr};
     std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
+
+    // Z6 (L35): GGML_Z6_HOST_SEGNALI=1, see host_signals
+    struct host_signals * signals       = nullptr; // host memory
+    uint32_t            * signals_state = nullptr; // device memory
+    uint32_t              signals_last  = 0;       // number of the last call that the host has seen
+    std::atomic<bool>     signals_running{false};  // a graph may call: the thread that watches the calls does not sleep
+    std::chrono::steady_clock::time_point signals_end; // GGML_Z6_HOST_TEMPI=1
+
+    // Z6 (L36): GGML_Z6_F32_BF16=1, see ggml_cuda_internal_bf16_twin
+    struct bf16_twin {
+        const void * w;    // the F32 weights
+        void       * data; // the same values as BF16, nullptr if they are not all BF16 values
+    };
+    std::vector<bf16_twin> twins;
 
     ~ggml_cuda_internal_async();
 };
@@ -46,5 +62,30 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
 // true if the node reads the result of a side op that did not join yet
 bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const ggml_tensor * node);
 
+// Z6 (L35): before a graph is launched, and after the stream of the backend is idle
+void ggml_cuda_internal_async_begin(ggml_backend_cuda_context & ctx);
+void ggml_cuda_internal_async_idle(ggml_backend_cuda_context & ctx);
+
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+
+// Z6 (L21): call the functions of the host calls that wait for them now, without waiting for the stream. For the thread that launches the
+// chunks of a captured graph: the first chunks may already wait for a function while it launches the others
+// nothing without GGML_Z6_LANCI_SERVITI=1
+void ggml_cuda_internal_async_serve_pending(ggml_backend_cuda_context & ctx);
+
+// Z6: before a thread waits for an event: call the functions of the host calls of all the contexts until the event is done
+// (only with LLAMA_Z6_LOOKUP_GRAFO_MULTI=1 and host calls in use, otherwise nothing)
+void ggml_cuda_internal_async_serve_event(cudaEvent_t event);
+
+// Z6 (L36): GGML_Z6_F32_BF16=1: weights that the GGUF has as F32 but were trained as BF16 (the routers of the experts, 6 MiB for each layer) are
+// read as BF16: half of the bytes for the same values. The first matmul with them makes a copy in device memory and checks each value
+// returns the BF16 weights for w, contiguous rows of the same length, or nullptr
+const void * ggml_cuda_internal_bf16_twin(ggml_backend_cuda_context & ctx, const ggml_tensor * w);
+
+// Z6 (L69): mask is the result of ggml_internal_indexer_pick and it holds the list of the visible cells of each query, not a mask: the lists of k cells one
+// after the other and then the number of cells of each. nullptr if it is a mask
+const int32_t * ggml_cuda_internal_pick_list(const ggml_tensor * mask);
+
+// Z6 (L43): src1 is a read of ggml_internal_hc_step: its q8_1 rows, or nullptr if there are none
+const void * ggml_cuda_internal_hc_step_rows(const ggml_tensor * src1);

@@ -1300,8 +1300,24 @@ static void mul_mat_vec_q_switch_fusion(
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
 }
 
-template <ggml_type type>
-static void mul_mat_vec_q_moe_launch(
+// Z6 (L25): GGML_Z6_MOE_RIGHE=N gives N rows (4, 8 or 16) to each block of the MoE kernel if a warp reads a row in at most two iterations.
+// With 2 rows such blocks end so fast that the time goes into starting them (Nano: 768 columns, 4096 rows, 10 experts are 20480 blocks).
+// The sums of a row do not depend on the other rows of the block, so the results are the same bit for bit. 0 or unset: always 2 rows
+static int mul_mat_vec_q_moe_z6_rows() {
+    static const int n_rows = [] {
+        const char * env = getenv("GGML_Z6_MOE_RIGHE");
+        const int    n   = env != nullptr ? atoi(env) : 0;
+        if (n == 4 || n == 8 || n == 16) {
+            GGML_LOG_INFO("%s: GGML_Z6_MOE_RIGHE=%d: %d rows per block of the MoE kernel for MXFP4 experts with few columns\n", __func__, n, n);
+            return n;
+        }
+        return 0;
+    }();
+    return n_rows;
+}
+
+template <ggml_type type, int rows_per_block>
+static void mul_mat_vec_q_moe_launch_rows(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
         const ggml_type type_dst, const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
@@ -1309,7 +1325,6 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
@@ -1344,6 +1359,24 @@ static void mul_mat_vec_q_moe_launch(
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+template <ggml_type type, typename... Args>
+static void mul_mat_vec_q_moe_launch(const uint32_t ncols_x, const uint32_t nrows_x, const int warp_size, Args... args) {
+    if constexpr (type == GGML_TYPE_MXFP4) {
+        constexpr int qk = ggml_cuda_type_traits<type>::qk;
+        constexpr int qi = ggml_cuda_type_traits<type>::qi;
+        const uint32_t ncols_per_iter = get_vdr_mmvq(type)*warp_size/qi*qk; // columns that a warp reads in an iteration
+        if (ncols_x <= 2*ncols_per_iter && nrows_x % 16 == 0) {
+            switch (mul_mat_vec_q_moe_z6_rows()) {
+                case  4: mul_mat_vec_q_moe_launch_rows<type,  4>(args...); return;
+                case  8: mul_mat_vec_q_moe_launch_rows<type,  8>(args...); return;
+                case 16: mul_mat_vec_q_moe_launch_rows<type, 16>(args...); return;
+                default: break;
+            }
+        }
+    }
+    mul_mat_vec_q_moe_launch_rows<type, 2>(args...); // 2 gives best perf based on tuning
 }
 
 template <ggml_type type>
@@ -1438,7 +1471,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
-        mul_mat_vec_q_moe_launch<type>(
+        mul_mat_vec_q_moe_launch<type>(ncols_x, nrows_x, warp_size,
             vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
