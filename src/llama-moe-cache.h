@@ -34,6 +34,9 @@ struct llama_moe_cache_lookup {
     // [n_expert_used, n_tokens] misses of a lookup within the graph that the cache computes from the host experts while the graph runs,
     // -1 for the other experts, or nullptr
     ggml_tensor * host_ids = nullptr;
+
+    // Z6 (L23): one pass for the cached and the copied experts, after the part of the layer that does not depend on them (see z6_one_pass)
+    bool one_pass = false;
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
@@ -83,6 +86,31 @@ public:
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
 
+    // Z6 (L27): LLAMA_Z6_ESPERTI_GEN_TUTTI=1: the CPU computes all the experts of a small ubatch, without a lookup in the cache, while the device
+    // computes the rest of the layer (see llama_z6_moe_cpu_rows). Same result as build_experts, nullptr if not for this layer or ubatch
+    // Z6 (L31): LLAMA_Z6_ESPERTI_CALDI=file: the device computes those that it keeps (see impl::z6_hot) meanwhile, with build: the rows of the ids >= 0 from
+    // the experts up and down, zeros for the others
+    typedef ggml_tensor * (*z6_build_hot_t)(ggml_tensor * x, ggml_tensor * ids, ggml_tensor * up, ggml_tensor * down, void * user_data);
+    ggml_tensor * z6_build_all(const llm_graph_context & g, int32_t il, ggml_tensor * cur, ggml_tensor * selected_experts, ggml_tensor * up, ggml_tensor * down,
+            z6_build_hot_t build = nullptr, void * user_data = nullptr) const;
+
+    // Z6 (L47): the experts of a layer that another device computes in the graphs of up to n_tokens tokens while the CPU computes the others, see
+    // llama_z6_peer::get_rows. slots: [n_expert], >= 0 for these experts. False if the CPU does not compute the experts of the layer with z6_build_all
+    bool z6_set_rows(const llama_model & model, int32_t il, const std::vector<int32_t> & slots, int64_t n_tokens);
+
+    // the host memory of such a call of layer il: the selected experts [n_used, n_tokens], the input [n_embd, n_tokens] and the result
+    // [n_embd, n_used, n_tokens], where the device and the CPU leave their rows
+    struct z6_call {
+        int32_t * ids;
+        float   * x;
+        float   * y;
+        int64_t   n_used;
+    };
+    z6_call z6_get_call(int32_t il, int64_t n_tokens) const;
+
+    // all the rows of the call to y, by the CPU
+    void z6_compute_call(int32_t il, int64_t n_tokens, float * y) const;
+
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
 
@@ -91,7 +119,11 @@ public:
 
     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
     // returns the number of experts copied, 0 if expert e is not in the cache
-    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+    // Z6 (L9): stream = backend su cui accodare la copia, un altro stream dello stesso device (nullptr = backend)
+    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last, ggml_backend_t stream = nullptr);
+
+    // Z6 (L9): gli esperti di w si leggono con direct I/O (niente caricamento anticipato)
+    bool z6_direct_io(const ggml_tensor * w) const;
 
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
     // returns false if direct I/O is not used for w
