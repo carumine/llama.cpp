@@ -1988,6 +1988,65 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
     }
 
+    // Z6 (L9): con LLAMA_Z6_LIVELLI_ALTERNATI=1 i livelli MoE si alternano fra le GPU invece di stare a blocchi contigui, con lo stesso
+    // numero di livelli MoE per GPU che dà -ts. Gli altri livelli seguono il MoE dopo; quelli in coda e l'uscita restano dov'erano.
+    // Serve al caricamento anticipato degli esperti (GGML_Z6_PRECARICA): due link PCIe insieme. Vale per N GPU
+    {
+        const char * v = getenv("LLAMA_Z6_LIVELLI_ALTERNATI");
+        if (v != nullptr && atoi(v) != 0 && n_devices() > 1 && hparams.n_expert > 0) {
+            const int n_layer = hparams.n_layer();
+            std::vector<int> moe;
+            std::vector<int> quota(n_devices(), 0);
+            std::vector<llama_model::impl::layer_dev> dev_di(n_devices());
+            bool ok = true;
+            for (int il = 0; il < n_layer && ok; ++il) {
+                size_t d = 0;
+                while (d < n_devices() && devices[d].dev != pimpl->dev_layer[il].dev) {
+                    d++;
+                }
+                ok = d < n_devices(); // tutti i livelli su GPU, altrimenti non si tocca nulla
+                if (ok) {
+                    dev_di[d] = pimpl->dev_layer[il];
+                    if (hparams.n_ff_exp(il) > 0) {
+                        moe.push_back(il);
+                        quota[d]++;
+                    }
+                }
+            }
+            if (ok && !moe.empty()) {
+                std::vector<int> dati(n_devices(), 0);
+                std::string riga;
+                int prec = -1;
+                int il0  = 0;
+                for (size_t k = 0; k < moe.size(); ++k) {
+                    // la GPU più indietro sulla sua quota; a pari merito non quella di prima
+                    int    scelta = -1;
+                    double meglio = 0.0;
+                    for (int d = 0; d < (int) n_devices(); ++d) {
+                        if (dati[d] >= quota[d]) {
+                            continue;
+                        }
+                        const double debito = (double) quota[d]*(k + 1)/moe.size() - dati[d] - (d == prec ? 1e-6 : 0.0);
+                        if (scelta < 0 || debito > meglio) {
+                            scelta = d;
+                            meglio = debito;
+                        }
+                    }
+                    GGML_ASSERT(scelta >= 0);
+                    dati[scelta]++;
+                    prec = scelta;
+                    for (; il0 <= moe[k]; ++il0) {
+                        pimpl->dev_layer[il0] = dev_di[scelta];
+                    }
+                    riga += std::to_string(scelta);
+                }
+                LLAMA_LOG_INFO("%s: LLAMA_Z6_LIVELLI_ALTERNATI=1: %zu livelli MoE sulle GPU %s\n", __func__, moe.size(), riga.c_str());
+            } else {
+                LLAMA_LOG_WARN("%s: LLAMA_Z6_LIVELLI_ALTERNATI ignorata: livelli fuori dalle GPU o nessun MoE\n", __func__);
+            }
+        }
+    }
+
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 
@@ -3254,6 +3313,12 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // add on pooling layer
     llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
 
+    // Z6 (L24): the rows for a draft on another device come before the LM head, so they do not wait for it
+    const bool z6_h_rows_first = llm_graph_context::z6_h_rows_device() != nullptr;
+    if (z6_h_rows_first) {
+        llm->build_h_nextn_dev();
+    }
+
     // add the LM head (if the context outputs logits)
     llm->build_logits();
 
@@ -3268,7 +3333,9 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 
     llm->build_layer_inp_dev();
 
-    llm->build_h_nextn_dev();
+    if (!z6_h_rows_first) {
+        llm->build_h_nextn_dev();
+    }
 
     llm->res->set_outputs(params);
 
@@ -3991,6 +4058,73 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
     }
 
     return n_tokens * (uint32_t) tensor->ne[0];
+}
+
+// Z6: letta una volta, come le variabili delle patch A e B
+bool llama_z6_mtp_testa_condivisa() {
+    static const bool accesa = [] {
+        const char * v = getenv("LLAMA_Z6_MTP_TESTA_CONDIVISA");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    return accesa;
+}
+
+// Z6 (LLAMA_Z6_MTP_TESTA_CONDIVISA=1): la bozza caricata senza token_embd e output (nemochonk.cpp, load_arch_tensors)
+// usa i tensori del bersaglio. Si rifiuta ciò che non darebbe gli stessi conti della copia propria: un altro modello;
+// nome, tipo o forma diversi da quelli nel file della bozza; una scala, una rotazione o una politica di precisione del
+// bersaglio su quel tensore (il grafo della bozza legge solo le proprie); un buffer su un device che la bozza non usa
+// (il suo scheduler non avrebbe quel backend). Prima tutti i controlli, poi i legami: su errore la bozza resta com'era.
+int32_t llama_model_z6_condividi_testa(struct llama_model * dft, const struct llama_model * tgt) {
+    if (dft == nullptr || dft->z6_testa_dal_file.empty()) {
+        return 0; // niente da condividere: variabile spenta o bozza con la testa propria
+    }
+    if (tgt == nullptr || tgt->arch != dft->arch || tgt->name != dft->name) {
+        LLAMA_LOG_ERROR("%s: Z6: the draft '%s' and the target '%s' are not the same model, the head is not shared\n",
+                __func__, dft->name.c_str(), tgt ? tgt->name.c_str() : "(none)");
+        return -1;
+    }
+
+    std::vector<std::pair<ggml_tensor **, ggml_tensor *>> legami;
+    std::string elenco;
+    size_t byte = 0;
+    for (const ggml_tensor & f : dft->z6_testa_dal_file) {
+        const bool is_output = strcmp(f.name, "output.weight") == 0;
+        ggml_tensor * t = is_output ? tgt->output : tgt->tok_embd;
+
+        const char * perche = nullptr;
+        if (t == nullptr || t->buffer == nullptr) {
+            perche = "it is missing in the target";
+        } else if (strcmp(t->name, f.name) != 0 || t->type != f.type || !ggml_are_same_shape(t, &f)) {
+            perche = "name, type or shape differ";
+        } else if (tgt->w_scales.get(t) || tgt->w_scales.get_input(t) || tgt->hdmd.rot.count(t) || tgt->hdmd.inv.count(t) ||
+                tgt->prec_policy.prec_acc.count(t) || tgt->prec_policy.prec_src1.count(t)) {
+            perche = "the target has a scale, a rotation or a precision policy on it";
+        } else {
+            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+            bool usabile = ggml_backend_buft_is_host(buft);
+            for (const llama_device & d : dft->devices) {
+                usabile = usabile || d.dev == ggml_backend_buft_get_device(buft);
+            }
+            if (!usabile) {
+                perche = "it is on a device that the draft does not use";
+            }
+        }
+        if (perche != nullptr) {
+            LLAMA_LOG_ERROR("%s: Z6: cannot take '%s' from the target: %s\n", __func__, f.name, perche);
+            return -1;
+        }
+
+        legami.emplace_back(is_output ? &dft->output : &dft->tok_embd, t);
+        elenco += format("%s%s (%s)", elenco.empty() ? "" : ", ", t->name, ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer)));
+        byte   += ggml_nbytes(t);
+    }
+    for (const auto & [dst, src] : legami) {
+        *dst = src;
+    }
+
+    LLAMA_LOG_INFO("%s: Z6: the draft uses %s of the target, %.2f MiB not loaded twice (LLAMA_Z6_MTP_TESTA_CONDIVISA=1)\n",
+            __func__, elenco.c_str(), byte/1024.0/1024.0);
+    return 1;
 }
 
 std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, const char * name) {

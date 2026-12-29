@@ -223,6 +223,43 @@ LLAMA_API uint32_t llama_model_get_tok_embd(const struct llama_model * model, fl
 // returns the number of elements written or 0 on error
 LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out);
 
+// Z6 (LLAMA_Z6_MTP_TESTA_CONDIVISA=1): a una bozza MTP caricata senza token_embd e output lega quelli del bersaglio,
+// dopo i controlli (stesso modello, nome, tipo, forma, nessuna scala o rotazione, device usato dalla bozza).
+// Da chiamare dopo il caricamento della bozza e prima del suo contesto; il bersaglio deve vivere più della bozza.
+// 0 = niente da fare (variabile spenta o bozza con la testa propria), 1 = legati, -1 = errore, scritto nel log
+LLAMA_API int32_t llama_model_z6_condividi_testa(struct llama_model * dft, const struct llama_model * tgt);
+
+// Z6: LLAMA_Z6_TAPPE=1, only for measures: a stage of a step begins. The time from each stage to the next one is printed when the process ends
+LLAMA_API void llama_z6_stage(const char * name);
+
+// Z6 (L50, L51): LLAMA_Z6_CATENA: all the drafts between two batches of the target with one graph of ctx_dft, an MTP context that reads the rows of the
+// target on its device (llama_set_ctx_state_src)
+// true if ctx_dft can draft n tokens in this way
+LLAMA_API bool llama_z6_draft_init(const struct llama_context * ctx_dft, int32_t n);
+// the batch: tokens that only store their keys and values, the last known token, then n - 1 tokens whose ids are not read. All with the rows of their states and
+// without outputs
+LLAMA_API int32_t llama_z6_draft_decode(struct llama_context * ctx_dft, const struct llama_batch_ext * batch, int32_t n);
+// waits for the first n tokens of the last graph, false if they do not come
+LLAMA_API bool llama_z6_draft_get(const struct llama_context * ctx_dft, llama_token * tokens, int32_t n);
+// the last n tokens of the next batch of the target are the first ones of the last graph, whatever their ids in the batch: the target does not wait for the
+// host to know them. false if it cannot (always with LLAMA_Z6_CATENA=1). n = 0: the ids of the batch are right again
+LLAMA_API bool llama_z6_draft_use(struct llama_context * ctx_dft, int32_t n);
+
+// Z6 (L48): with LLAMA_Z6_CANDIDATI=1 the logits stay on the devices until llama_get_logits() or llama_get_logits_ith() asks for them, but the host has
+// those that a top-k can need: the tokens and the logits of output i that can be among the k largest ones, in any order. false: only the others are there
+// call llama_synchronize() before
+LLAMA_API bool llama_z6_get_top_ith(struct llama_context * ctx, int32_t i, int32_t k, std::vector<std::pair<llama_token, float>> & res);
+
+// Z6 (L64): LLAMA_Z6_TESTA_PRIMA: the logits of the tokens that the model chooses nearly always come before the others. After the launch of a batch and
+// without llama_synchronize(): waits for them. false if this batch does not have them
+LLAMA_API bool llama_z6_first_wait(struct llama_context * ctx);
+// then, as llama_z6_get_top_ith, but only from these tokens
+LLAMA_API bool llama_z6_first_get_ith(struct llama_context * ctx, int32_t i, int32_t k, std::vector<std::pair<llama_token, float>> & res);
+
+// Z6 (L44): runs fn(arg, ith, nth) on each thread of the crew that computes the experts (LLAMA_Z6_SQUADRA=1), which is awake and idle between two batches,
+// and waits for them. false if there is no crew
+LLAMA_API bool llama_z6_crew_run(void (*fn)(void * arg, int ith, int nth), void * arg);
+
 // weights of the loaded model with this name, writing to them changes the model
 // can be more than one, e.g. tied embeddings loaded in 2 buffers
 // It will be removed as part of the quantization refactor (https://github.com/ggml-org/llama.cpp/issues/34801)

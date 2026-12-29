@@ -1781,9 +1781,20 @@ struct llama_model_nemochonk : public llama_model_base {
         graph(const llm_graph_params & params);
         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
         ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
+        void          build_mtp_chain(llm_graph_input_mem_hybrid * inp); // Z6 (L50)
         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_mqa_row(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t row);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
-        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_moe_routed(ggml_tensor * routed, int il);
+        ggml_tensor * build_moe_shared(ggml_tensor * x, int il);
+        bool z6_route_first(const ggml_tensor * routed) const;
+        ggml_tensor * z6_put(ggml_tensor * x, int il);
+        ggml_tensor * z6_ticket = nullptr; // Z6 (L54): the input of the attention of this layer is already on its way
+        // row: x is this row of the ubatch, whose keys are already stored, or -1: x has all the rows
+        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t row = -1);
+        ggml_tensor * build_indexer_last(llm_graph_input_mem_hybrid * inp);
+        ggml_tensor * z6_last = nullptr; // Z6 (L70)
+        void          store_indexer_keys(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t row = 0);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
     };
 };

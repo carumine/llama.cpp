@@ -3,6 +3,8 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-z6-moe-cpu.h"
+#include "llama-z6-peer.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -605,7 +607,7 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
-        reps[s] = n_rep;
+        reps[s] = n_rep*n_rep_stride;
 
         // the conv history is [window | pending]: the window after the kept tokens
         for (int64_t c = 0; c < n_conv; ++c) {
@@ -1631,6 +1633,13 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    z6_peer_logits  = nullptr;
+    z6_peer_backend = nullptr;
+    std::fill(std::begin(z6_top), std::end(z6_top), nullptr);
+    std::fill(std::begin(z6_peer_tokens), std::end(z6_peer_tokens), nullptr);
+    z6_peer_others  = nullptr;
+    z6_peer_rows    = false;
+    z6_reads_slots  = false;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -1806,6 +1815,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    z6_peer          (params.z6_peer),
+    z6_draft         (params.z6_draft),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -2624,8 +2635,61 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
+    // Z6 (L26): the host experts of a large ubatch on the CPU, while the device computes the part of the layer that does not depend on them
+    const bool z6_plain = type_op == LLM_FFN_RELU_SQR && !gate_exps && !gate_up_exps && !up_exps_b && !down_exps_b && !post_exp_norm && !weight_before_ffn &&
+            n_expert_used == hparams.n_expert_used(il) && loras->empty() && hdmd == nullptr && !get_weight_scale(up_exps) && !get_weight_scale(down_exps) &&
+            !get_input_scale(up_exps) && !get_input_scale(down_exps);
+    if (z6_plain && llama_z6_moe_cpu_ok(up_exps, down_exps, n_tokens)) {
+        ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+        ggml_build_forward_expand(gf, ids);
+        if (z6_meanwhile) {
+            z6_meanwhile();
+            z6_meanwhile = nullptr;
+        }
+        ggml_tensor * args[] = { cur, ids, weights, up_exps, down_exps };
+        ggml_tensor * moe_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1, args, 5, llama_z6_moe_cpu_op, llama_z6_crew_on() ? 1 : GGML_N_TASKS_MAX,
+                llama_z6_moe_cpu_get(sched, hparams.relu_clamp));
+        ggml_build_forward_expand(gf, moe_out);
+        cb(moe_out, "ffn_moe_out", il);
+        return moe_out;
+    }
+
+    // Z6 (L27): or all the experts of a small ubatch, without the MoE cache
+    auto z6_build_hot = [&](ggml_tensor * x, ggml_tensor * ids, ggml_tensor * up, ggml_tensor * down) { // as build_experts below
+        ggml_tensor * res = ggml_mul_mat_id_ext(ctx0, up, x, ids, nullptr, nullptr);
+        set_prec_mm_id(res, up_exps);
+        cb(res, "ffn_moe_up_hot", il);
+        res = ggml_sqr(ctx0, build_relu_clamp(ctx0, res, hparams.relu_clamp));
+        res = ggml_mul_mat_id_ext(ctx0, down, res, ids, nullptr, nullptr);
+        set_prec_mm_id(res, down_exps);
+        cb(res, "ffn_moe_down_hot", il);
+        return res;
+    };
+    static const bool z6_sum_on = [] {
+        const char * env = getenv("LLAMA_Z6_SOMMA_UNITA");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    z6_sum = {};
+    if (z6_sum_on && z6_plain && (bool) z6_meanwhile) {
+        z6_sum.weights = weights;
+    }
+    ggml_tensor * z6_experts = z6_plain && moe_cache != nullptr ? moe_cache->z6_build_all(*this, il, cur, selected_experts, up_exps, down_exps,
+            [](ggml_tensor * x, ggml_tensor * ids, ggml_tensor * up, ggml_tensor * down, void * user_data) {
+                return (*static_cast<decltype(z6_build_hot) *>(user_data))(x, ids, up, down);
+            }, &z6_build_hot) : nullptr;
+    if (z6_sum.res != nullptr) {
+        ggml_tensor * moe_out = z6_sum.res;
+        z6_sum = {};
+        cb(moe_out, "ffn_moe_out", il);
+        return moe_out;
+    }
+    z6_sum = {};
+    if (z6_experts == nullptr && llama_z6_moe_cpu_by_neuron(down_exps)) {
+        GGML_ABORT("layer %d: LLAMA_Z6_ESPERTI_SPARSI: no other path can read the experts by neuron, %d tokens", il, (int) n_tokens);
+    }
+
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    const llama_moe_cache_lookup cache = moe_cache == nullptr || z6_experts != nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
@@ -2788,7 +2852,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
+    // Z6 (L27): the experts left to the CPU by the MoE cache
+    z6_rows_up   = z6_plain ? up_exps   : nullptr;
+    z6_rows_down = z6_plain ? down_exps : nullptr;
+
+    ggml_tensor * experts = z6_experts != nullptr ? z6_experts : cache.slots == nullptr ?
         build_experts(cur, selected_experts, nullptr, true) :
         moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
@@ -2832,7 +2900,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+    const uint32_t n_expert_used_il = std::min<uint32_t>(hparams.n_expert_used(il), n_expert_used);
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
@@ -3579,7 +3647,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
             int       il,
-        ggml_tensor * mask) const {
+        ggml_tensor * mask,
+            int64_t   n_kv_max) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot[il]) {
@@ -3627,7 +3696,7 @@ ggml_tensor * llm_graph_context::build_attn(
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, n_kv_max, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
@@ -3644,6 +3713,30 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     return cur;
+}
+
+void llm_graph_context::store_attn_kv(llm_graph_input_attn_kv * inp, ggml_tensor * k_cur, ggml_tensor * v_cur, int il, int64_t row) const {
+    if (inp->self_k_rot[il]) {
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+    }
+    if (inp->self_v_rot[il]) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+    }
+
+    const auto * mctx_cur = inp->mctx;
+
+    build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
+
+    ggml_tensor * k_idxs = inp->get_k_idxs();
+    ggml_tensor * v_idxs = inp->get_v_idxs();
+    if (k_cur->ne[2] != n_tokens) {
+        GGML_ASSERT(v_idxs->ne[0] == n_tokens && "the values must not be transposed");
+        k_idxs = ggml_view_1d(ctx0, k_idxs, k_cur->ne[2], row*k_idxs->nb[0]);
+        v_idxs = ggml_view_1d(ctx0, v_idxs, k_cur->ne[2], row*v_idxs->nb[0]);
+    }
+
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
 }
 
 static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
@@ -4339,6 +4432,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
         inp->n_conv = std::max(n_conv_r, n_conv_p);
         inp->n_pend = cparams.n_rs_seq + 1;
+        inp->n_rep_stride = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
         ggml_set_input(inp->rep_cols);
@@ -4800,6 +4894,26 @@ void llm_graph_context::build_layer_inp_dev() const {
     res->add_input(std::move(inp));
 }
 
+const char * llm_graph_context::z6_h_rows_device() {
+    static const char * const name = [] {
+        const char * env = getenv("LLAMA_Z6_RIGHE_H");
+        return env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0 ? env : nullptr;
+    }();
+    return name;
+}
+
+// Z6 (L64): the rows of the tokens of the graph are the first ones of the batch
+class llm_graph_input_z6_first_rows : public llm_graph_input_i {
+public:
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return llama_z6_peer::is_first(params.ubatch);
+    }
+};
+
 void llm_graph_context::build_h_nextn_dev() const {
     ggml_tensor * src = res->t_h_nextn;
     if (h_nextn_dev == nullptr || src == nullptr) {
@@ -4808,6 +4922,12 @@ void llm_graph_context::build_h_nextn_dev() const {
 
     // the device buffer is only enabled for the unmasked extraction, which has a row per batch token
     GGML_ASSERT(src->ne[0] == h_nextn_dev->ne[0] && ggml_nrows(src) == n_tokens);
+
+    if (z6_peer != nullptr && z6_peer->has_rows(*this)) { // Z6 (L64)
+        res->z6_peer_rows = true;
+        res->add_input(std::make_unique<llm_graph_input_z6_first_rows>());
+        return;
+    }
 
     auto inp = std::make_unique<llm_graph_input_batch_idxs>();
 

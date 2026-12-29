@@ -862,6 +862,10 @@ struct llama_model {
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
+    // Z6 (LLAMA_Z6_MTP_TESTA_CONDIVISA=1): token_embd e output saltati nel file della sola testa MTP, da prendere dal
+    // bersaglio con llama_model_z6_condividi_testa; qui la loro descrizione nel file (nome, tipo, forma). Vuoto se spenta.
+    std::vector<ggml_tensor> z6_testa_dal_file;
+
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;
@@ -1197,6 +1201,9 @@ struct llama_model_base : public llama_model {
 };
 
 const char * llm_type_name(llm_type type);
+
+// Z6: LLAMA_Z6_MTP_TESTA_CONDIVISA=1 accesa; assente, vuota o 0 spenta. Letta una volta.
+bool llama_z6_mtp_testa_condivisa();
 
 // convenience macro for loading local variables for load_tensors() in llama_model_base
 // note: cast to int64_t since we will use these for the tensor dimensions

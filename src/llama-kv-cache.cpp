@@ -1711,7 +1711,20 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // Z6 (L20): every used cell belongs to the sequence of the ubatch
+    bool single_seq;
 };
+
+// Z6 (L20): LLAMA_Z6_MASCHERA_VELOCE=1 fills the causal mask from the positions alone if the context has one sequence
+// 2 also fills it as before and compares, only for tests
+static int z6_maschera_veloce() {
+    static const int mode = [] {
+        const char * env = getenv("LLAMA_Z6_MASCHERA_VELOCE");
+        return env ? atoi(env) : 0;
+    }();
+    return mode;
+}
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
@@ -1798,6 +1811,14 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     idxs.reserve(ubatch->n_tokens + n_swa + 32);
 
                     seq_srct[seq_id] = i;
+                }
+            }
+
+            // Z6 (L20): the loop below also reads the sequence set of each cell, which takes longer than the rest of the row
+            if constexpr (causal && !swa && !is_2d && !alibi) {
+                if (args.single_seq && !prev && !rows) {
+                    cells.causal_mask_row(n_kv, p1, seq_pos_min[seq_id] - (llama_pos) (n_swa + 32), mask_keep, mask_drop, data + idst, idxs);
+                    continue;
                 }
             }
 
@@ -1919,6 +1940,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+bool llama_kv_cache::in_order() const {
+    return n_seq_max == 1 && n_stream == 1 && n_swa == 0 && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi && v_cells[0].in_order();
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -1966,7 +1991,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         //const int64_t t_start = ggml_time_us();
 
-        const args_set_input_attn_mask args = {
+        args_set_input_attn_mask args = {
             /*.hparams          =*/ hparams,
             /*.ubatch           =*/ ubatch,
             /*.v_cells          =*/ v_cells,
@@ -1978,12 +2003,24 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.single_seq       =*/ z6_maschera_veloce() > 0 && n_seq_max == 1,
         };
 
         if (dst->type == GGML_TYPE_F16) {
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+        }
+
+        if (args.single_seq && z6_maschera_veloce() == 2) {
+            args.single_seq = false;
+            std::vector<uint8_t> ref(ggml_nbytes(dst));
+            if (dst->type == GGML_TYPE_F16) {
+                set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) ref.data(), causal_attn);
+            } else {
+                set_input_attn_mask_impl<float>(args, (float *) ref.data(), causal_attn);
+            }
+            GGML_ASSERT(memcmp(ref.data(), dst->data, ref.size()) == 0 && "LLAMA_Z6_MASCHERA_VELOCE: the mask differs");
         }
 
         //const int64_t t_end = ggml_time_us();
@@ -3217,6 +3254,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+bool llama_kv_cache_context::in_order() const {
+    return kv->in_order();
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

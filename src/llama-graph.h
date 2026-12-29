@@ -24,6 +24,8 @@ struct llama_prec_policy;
 struct llama_hadamard;
 
 class llama_moe_cache;
+class llama_z6_peer;
+struct llama_z6_draft;
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -352,6 +354,7 @@ public:
     bool          has_rep  = false;
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
     int64_t       n_pend   = 0;       // pending slots per seq
+    int64_t       n_rep_stride = 1;
     ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
     ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
 
@@ -903,6 +906,8 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_z6_peer          * z6_peer; // Z6 (L38)
+    const llama_z6_draft         * z6_draft; // Z6 (L49): of the target, also in the graphs of the draft
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1002,6 +1007,8 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            cparams.z6_chain                == other.cparams.z6_chain                &&
+            z6_draft      == other.z6_draft      &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
@@ -1070,6 +1077,17 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    // Z6 (L38): the logits after those of t_logits in each row, if the graph of another device computes them, see llama_z6_peer
+    ggml_tensor  * z6_peer_logits  = nullptr;
+    ggml_backend_t z6_peer_backend = nullptr;
+    // Z6 (L48): host memory with the values of each row of the logits that a top-k can need, see llama_z6_peer::get_top
+    const uint8_t * z6_top[3] = {};
+    // Z6 (L64): with LLAMA_Z6_TESTA_PRIMA the tokens of the columns of t_logits, z6_peer_logits and z6_peer_others, in place of the order above
+    const int32_t * z6_peer_tokens[3] = {};
+    ggml_tensor   * z6_peer_others    = nullptr;
+    bool            z6_peer_rows      = false; // the rows of h_nextn_dev come with llama_z6_peer::put_rows, after the launch of the graph
+    bool z6_reads_slots = false; // Z6 (L51): the graph takes the ids of the last tokens from the slots of the draft, see llama_z6_draft::n_unknown
+
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
@@ -1180,6 +1198,8 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    const llama_z6_peer          * z6_peer; // Z6 (L38)
+    const llama_z6_draft         * z6_draft; // Z6 (L49)
 
     const llama_hadamard * hdmd;
 
@@ -1197,6 +1217,27 @@ struct llm_graph_context {
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;
+
+    // Z6 (L11): the part of a layer that does not depend on its experts. The MoE cache calls it once, between the experts in the cache
+    // and those left to the CPU, so that the device computes it while the CPU computes the misses (see llama_moe_cache::build_experts)
+    // the model that sets it calls it itself if it is still set after build_moe_ffn (no CPU part in this graph)
+    mutable std::function<void()> z6_meanwhile;
+
+    // Z6 (L75): LLAMA_Z6_SOMMA_UNITA=1: the experts of a layer that the CPU computes, for an op of z6_meanwhile that takes them and sums them while it computes
+    // something else (see ggml_internal_mul_mats). Set by llama_moe_cache::z6_build_all. The op sets res
+    struct z6_sum_t {
+        ggml_tensor * ticket  = nullptr; // nullptr: none
+        ggml_tensor * weights = nullptr; // [1, n_expert_used, n_tokens]
+        ggml_tensor * args[2] = {};      // of the call, not to be overwritten before
+        int64_t       n_embd  = 0;       // of an expert
+        int64_t       addr[2] = {};      // of the rows in the host memory, of the helper
+        ggml_tensor * res     = nullptr; // [n_embd, n_tokens]
+    };
+    mutable z6_sum_t z6_sum;
+
+    // Z6 (L27): the weights of the experts being built, if llama_z6_moe_cpu_rows can compute them (see llama_moe_cache::build_experts)
+    mutable ggml_tensor * z6_rows_up   = nullptr;
+    mutable ggml_tensor * z6_rows_down = nullptr;
 
     llm_graph_context(const llm_graph_params & params);
     virtual ~llm_graph_context() = default;
@@ -1421,7 +1462,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
                     int   il,
-            ggml_tensor * mask = nullptr) const;
+            ggml_tensor * mask = nullptr,
+                int64_t   n_kv_max = 0) const; // the most cells that a row of mask leaves visible, 0: not known
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 
@@ -1629,6 +1671,13 @@ struct llm_graph_context {
 
     // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
     void build_h_nextn_dev() const;
+
+    // Z6 (L45): stores the keys and the values as build_attn does, without the attention
+    // row: the first row of the ubatch that k_cur and v_cur have
+    void store_attn_kv(llm_graph_input_attn_kv * inp, ggml_tensor * k_cur, ggml_tensor * v_cur, int il, int64_t row = 0) const;
+
+    // Z6 (L24): the device of LLAMA_Z6_RIGHE_H (read once), nullptr if not set, see llama_context::h_nextn_dev_alloc
+    static const char * z6_h_rows_device();
 
     //
     // dense (out)

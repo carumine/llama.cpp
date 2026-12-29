@@ -86,6 +86,7 @@ public:
         }
 
         has_shift = false;
+        n_moved   = 0;
 
         used.clear();
 
@@ -226,7 +227,9 @@ public:
                 seq_pos_rm(i + j);
             }
 
+            n_moved -= is_moved(idx);
             pos[idx] = other.pos[j];
+            n_moved += is_moved(idx);
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
 
@@ -257,7 +260,9 @@ public:
                 seq_pos_rm(idx);
             }
 
+            n_moved -= is_moved(idx);
             pos[idx] = other.pos[j];
+            n_moved += is_moved(idx);
             ext[idx] = other.ext[j];
             seq[idx] = other.seq[j];
 
@@ -277,6 +282,7 @@ public:
         seq_pos_rm(i);
         seq[i].reset();
 
+        n_moved -= is_moved(i);
         pos[i] = -1;
         ext[i].reset();
         shift[i] = 0;
@@ -296,6 +302,7 @@ public:
         seq_pos_dec(seq_id, i);
 
         if (seq[i].none()) {
+            n_moved -= is_moved(i);
             pos[i] = -1;
             ext[i].reset();
             shift[i] = 0;
@@ -347,6 +354,7 @@ public:
             seq_pos_rm(i);
             seq[i].reset();
 
+            n_moved -= is_moved(i);
             pos[i] = -1;
             ext[i].reset();
             shift[i] = 0;
@@ -552,7 +560,44 @@ public:
         return seq_pos[seq_id].rbegin()->first;
     }
 
-    // note: call only if the cell is not empty
+    // Z6 (L70): the used cells are the first ones, each at the position of its index
+    bool in_order() const {
+        return n_moved == 0 && used_max_p1() == used.size();
+    }
+
+    // Z6 (L20): the row of the causal mask of a query at position p1 over the first n cells, when the cells can only hold one sequence:
+    // keep for the used cells up to p1, drop for the others. Adds the used cells from position lim on to idxs
+    template<typename T>
+    void causal_mask_row(uint32_t n, llama_pos p1, llama_pos lim, T keep, T drop, T * dst, std::vector<uint32_t> & idxs) const {
+        assert(n <= pos.size());
+        assert(p1 >= 0);
+
+        const llama_pos * p = pos.data();
+        for (uint32_t i = 0; i < n; ++i) {
+            dst[i] = (uint32_t) p[i] <= (uint32_t) p1 ? keep : drop; // an empty cell is -1, which is above any position here
+        }
+
+        // few cells are near the positions of the ubatch, skip the blocks without any
+        lim = std::max(lim, 0);
+        uint32_t i = 0;
+        for (; i + 64 <= n; i += 64) {
+            int32_t any = 0;
+            for (uint32_t j = 0; j < 64; ++j) {
+                any |= p[i + j] >= lim;
+            }
+            for (uint32_t j = 0; any && j < 64; ++j) {
+                if (p[i + j] >= lim) {
+                    idxs.push_back(i + j);
+                }
+            }
+        }
+        for (; i < n; ++i) {
+            if (p[i] >= lim) {
+                idxs.push_back(i);
+            }
+        }
+    }
+
     llama_pos pos_get(uint32_t i) const {
         assert(i < pos.size());
         assert(pos[i] != -1);
@@ -591,6 +636,7 @@ public:
         assert(seq[i].none());
 
         pos[i] = p;
+        n_moved += is_moved(i);
 
         used.insert(i);
     }
@@ -609,8 +655,10 @@ public:
 
         seq_pos_rm(i);
 
+        n_moved -= is_moved(i);
         pos[i]   += d;
         shift[i] += d;
+        n_moved += pos[i] >= 0 && is_moved(i);
 
         has_shift = true;
 
@@ -640,8 +688,10 @@ public:
 
         seq_pos_rm(i);
 
+        n_moved -= is_moved(i);
         pos[i]   /= d;
         shift[i] += p_old - pos[i];
+        n_moved += is_moved(i);
 
         seq_pos_add(i);
 
@@ -650,6 +700,13 @@ public:
 
 private:
     bool has_shift = false;
+
+    // Z6 (L70): number of used cells whose position is not their index
+    int32_t n_moved = 0;
+
+    bool is_moved(uint32_t i) const {
+        return pos[i] != -1 && pos[i] != (llama_pos) i;
+    }
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
     std::set<uint32_t> used;

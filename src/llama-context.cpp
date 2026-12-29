@@ -12,6 +12,9 @@
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
+#include "llama-z6-moe-cpu.h"
+#include "llama-z6-draft.h"
+#include "llama-z6-peer.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -198,10 +201,11 @@ llama_context::llama_context(
         cparams.n_rs_seq = 0;
     }
 
+    // TODO: consider a dedicated llm_arch_supports_rs_replay helper for the delta-net architecture list
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
     cparams.rs_replay = cparams.n_rs_seq > 0 && (
             model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
-            model.arch == LLM_ARCH_CLOVER_MOE ||
+            model.arch == LLM_ARCH_CLOVER_MOE || model.arch == LLM_ARCH_NEMOCHONK ||
             // KDA
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
@@ -649,6 +653,11 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
+        // Z6 (L38): it launches the graph of one device before that of another one, in their streams: one graph at a time
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.pipeline_parallel) {
+            z6_peer = llama_z6_peer::init(model, backend_ptrs, moe_cache.get());
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -680,6 +689,7 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+    z6_peer.reset();
 
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
     GGML_ASSERT(ctx_children.empty());
@@ -861,6 +871,10 @@ void llama_context::sched_new(const sched_params & params) {
     sched.reset(sched_next);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    if (z6_peer) {
+        ggml_backend_sched_z6_set_split_callback(sched.get(), sched_z6_split, this); // Z6 (L38)
+    }
+    ggml_backend_sched_z6_set_precarica_callback(sched.get(), sched_z6_precarica, this); // Z6 (L9): inerte senza GGML_Z6_PRECARICA
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     if (parent != nullptr) {
@@ -939,7 +953,8 @@ llama_context * llama_context::sched_shared_parent() const {
     }
 
     // a draft graph can overwrite the experts that the parent keeps between decode steps
-    if (parent->moe_cache && parent->moe_cache->borrow_active()) {
+    // Z6 (L27): without banks in the compute buffers the contexts could share them, but then they could no longer overlap
+    if (parent->moe_cache && (parent->moe_cache->borrow_active() || llama_z6_moe_cpu_rows_all())) {
         LLAMA_LOG_INFO("%s: the MoE cache uses the parent compute buffers, not sharing them\n", __func__);
         return nullptr;
     }
@@ -995,6 +1010,7 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
+    z6_drop_slots();
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1179,6 +1195,9 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    if (z6_peer) {
+        z6_peer->check();
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1276,6 +1295,8 @@ bool llama_context::memory_update(bool optimize) {
                 }
         }
 
+        z6_drop_slots();
+
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
         for (auto & res : gf_res_prev) {
@@ -1333,10 +1354,83 @@ enum llama_pooling_type llama_context::pooling_type() const {
     return cparams.pooling_type;
 }
 
+// the logits of a graph to host memory, asynchronously
+static void z6_get_logits(ggml_backend_sched_t sched, const llm_graph_result * res, float * out, int64_t n_outputs, int64_t n_vocab) {
+    ggml_tensor * t_logits = res->get_logits();
+    if (res->z6_peer_tokens[0] != nullptr) {
+        // Z6 (L64): the columns of each part are those of a list of tokens: not asynchronous
+        ggml_backend_sched_synchronize(sched);
+        const ggml_tensor * parts[3] = { t_logits, res->z6_peer_logits, res->z6_peer_others };
+        std::vector<float> data;
+        int64_t n_cols = 0;
+        for (int p = 0; p < 3; ++p) {
+            if (parts[p] == nullptr) {
+                continue;
+            }
+            const int64_t n = parts[p]->ne[0];
+            data.resize(n*n_outputs);
+            ggml_backend_tensor_get(parts[p], data.data(), 0, data.size()*sizeof(float));
+            for (int64_t i = 0; i < n_outputs; ++i) {
+                for (int64_t j = 0; j < n; ++j) {
+                    out[i*n_vocab + res->z6_peer_tokens[p][j]] = data[i*n + j];
+                }
+            }
+            n_cols += n;
+        }
+        GGML_ASSERT(n_cols == n_vocab);
+        return;
+    }
+    if (res->z6_peer_logits == nullptr) {
+        ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched, t_logits), t_logits, out, 0, n_outputs*n_vocab*sizeof(float));
+        return;
+    }
+    int64_t first = 0;
+    auto get = [&](ggml_tensor * t) {
+        ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, t);
+        GGML_ASSERT(backend != nullptr);
+        ggml_backend_tensor_get_2d_async(backend, t, out + first, 0, t->ne[0]*sizeof(float), n_outputs, t->nb[1], n_vocab*sizeof(float));
+        first += t->ne[0];
+    };
+    get(t_logits);
+    if (const ggml_tensor * t = res->z6_peer_logits; t != nullptr) { // Z6 (L38)
+        ggml_backend_tensor_get_2d_async(res->z6_peer_backend, t, out + first, 0, t->ne[0]*sizeof(float), n_outputs, t->nb[1], n_vocab*sizeof(float));
+        first += t->ne[0];
+    }
+    GGML_ASSERT(first == n_vocab);
+}
+
 float * llama_context::get_logits() {
+    z6_fetch_logits();
     output_reorder();
 
     return logits.data;
+}
+
+void llama_context::z6_fetch_logits() {
+    if (z6_res_logits == nullptr || z6_logits_fetched) {
+        return;
+    }
+    z6_logits_fetched = true;
+    z6_get_logits(sched.get(), z6_res_logits, logits.data, n_outputs, model.vocab.n_tokens());
+    ggml_backend_sched_synchronize(sched.get());
+}
+
+bool llama_context::z6_get_top_ith(int32_t i, int32_t k, std::vector<std::pair<llama_token, float>> & res) const {
+    if (z6_res_logits == nullptr || k > llama_z6_peer::max_top_k) {
+        return false;
+    }
+    return llama_z6_peer::get_top(z6_res_logits->z6_top, output_resolve_row(i), res);
+}
+
+bool llama_context::z6_first_wait() const {
+    return z6_res_logits != nullptr && z6_res_logits->z6_peer_tokens[0] != nullptr && z6_peer->wait_first();
+}
+
+bool llama_context::z6_first_get_ith(int32_t i, int32_t k, std::vector<std::pair<llama_token, float>> & res) const {
+    if (z6_res_logits == nullptr || z6_res_logits->z6_peer_tokens[0] == nullptr || k > llama_z6_peer::max_top_k) {
+        return false;
+    }
+    return llama_z6_peer::get_first(z6_res_logits->z6_top, output_resolve_row(i), res);
 }
 
 int64_t llama_context::output_resolve_row(int32_t i) const {
@@ -1369,6 +1463,7 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
+    z6_fetch_logits();
     output_reorder();
 
     try {
@@ -1839,6 +1934,7 @@ bool llama_context::h_nextn_dev_alloc() {
         ctx_h_nextn_dev.reset();
         ev_h_nextn_written_recorded = false;
         ev_h_nextn_read_recorded    = false;
+        z6_draft.reset();
     };
 
     // __func__ inside the lambda would be "operator()"
@@ -1858,6 +1954,18 @@ bool llama_context::h_nextn_dev_alloc() {
 
     h_nextn_dev_dev = model.dev_output();
     h_nextn_backend = h_nextn_dev_dev ? backend_from_dev(h_nextn_dev_dev) : nullptr;
+    // Z6 (L24): LLAMA_Z6_RIGHE_H=<device> keeps the rows on the device of an MTP draft that is not the one of the output head. The rows are then
+    // written before the head (see llama_model::build_graph), so the draft catches up with the batch while the other device computes the head
+    if (const char * name = llm_graph_context::z6_h_rows_device()) {
+        ggml_backend_dev_t dev = ggml_backend_dev_by_name(name);
+        ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
+        if (backend != nullptr) {
+            h_nextn_dev_dev = dev;
+            h_nextn_backend = backend;
+        } else {
+            LLAMA_LOG_WARN("%s: LLAMA_Z6_RIGHE_H: no backend for device %s, the rows stay on the output device\n", __func__, name);
+        }
+    }
     if (h_nextn_backend == nullptr) {
         return fail("no device backend for the model output");
     }
@@ -1888,7 +1996,44 @@ bool llama_context::h_nextn_dev_alloc() {
     LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
             ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
 
+    z6_draft = llama_z6_draft::init(h_nextn_dev_dev);
+
     return true;
+}
+
+bool llama_context::z6_draft_init(int32_t n) const {
+    const auto * draft = get_z6_draft();
+    if (draft == nullptr || !supports_state_row() || cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || model.arch != LLM_ARCH_NEMOCHONK || n < 1 || n > llama_z6_draft::max_draft ||
+            model.tok_embd == nullptr || model.output == nullptr) {
+        return false;
+    }
+    // everything on the device of the rows of the target
+    const auto device = [](const ggml_tensor * t) { return t->buffer != nullptr ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) : nullptr; };
+    const auto dev    = device(draft->slots);
+    return model.tok_embd->type == GGML_TYPE_Q8_0 && ggml_backend_buffer_is_host(model.tok_embd->buffer) && device(model.output) == dev &&
+        device(model.layers[model.hparams.n_layer()].attn_norm) == dev && (model.d2t == nullptr || device(model.d2t) == dev) && loras->empty() &&
+        draft->supports(backend_from_dev(dev), model.tok_embd, model.output->ne[1], model.d2t);
+}
+
+bool llama_context::z6_draft_use(int32_t n) const {
+    auto * draft = get_z6_draft();
+    if (n > 0 && (llama_z6_draft::level() < 2 || !draft->target_reads || !cparams.ctx_state_src->loras->empty())) {
+        return false;
+    }
+    draft->n_unknown = n;
+    return true;
+}
+
+int32_t llama_context::z6_draft_decode(const llama_batch_ext & batch, int32_t n) {
+    auto * draft = get_z6_draft();
+    GGML_ASSERT(draft != nullptr && batch.tokens.size() <= (size_t) llama_z6_draft::max_tokens);
+    cparams.z6_chain = n;
+    const int32_t rc = decode(batch);
+    cparams.z6_chain = 0;
+    for (int32_t i = 0; i < n && rc == 0; ++i) {
+        draft->n_graphs[i]++;
+    }
+    return rc;
 }
 
 bool llama_context::set_embeddings_nextn_dev(bool value) {
@@ -2096,11 +2241,70 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::z6_use_slot(uint32_t n) {
+    if (n == z6_slot) {
+        return;
+    }
+    if (z6_slots.size() <= std::max(n, z6_slot)) {
+        z6_slots.resize(std::max(n, z6_slot) + 1);
+    }
+    // the graphs share the compute buffers: the last one must be done with them
+    ggml_backend_sched_synchronize(sched.get());
+
+    z6_graphs & prev = z6_slots[z6_slot];
+    prev.sched              = std::move(sched);
+    prev.gf_res_prev        = std::move(gf_res_prev);
+    prev.gf_res_prev_active = gf_res_prev_active;
+
+    z6_graphs & next = z6_slots[n];
+    if (!next.sched) {
+        next.sched.reset(ggml_backend_sched_new_child(z6_slots[0].sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                sched_params_cur.max_nodes, false, sched_params_cur.op_offload));
+        ggml_backend_sched_set_copy_callback(next.sched.get(), sched_copy_experts, this);
+        if (z6_peer) {
+            ggml_backend_sched_z6_set_split_callback(next.sched.get(), sched_z6_split, this); // Z6 (L38)
+        }
+        ggml_backend_sched_z6_set_precarica_callback(next.sched.get(), sched_z6_precarica, this);
+        ggml_backend_sched_set_realloc_callback(next.sched.get(), sched_graph_realloc, this);
+        for (auto & res : next.gf_res_prev) {
+            res = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
+        }
+        next.gf_res_prev_active = nullptr;
+    }
+    sched              = std::move(next.sched);
+    gf_res_prev        = std::move(next.gf_res_prev);
+    gf_res_prev_active = next.gf_res_prev_active;
+    z6_slot = n;
+}
+
+void llama_context::z6_drop_slots() {
+    if (!z6_slots.empty()) {
+        z6_use_slot(0);
+        z6_slots.clear();
+    }
+}
+
+// Z6 (L26): tokens of the ubatch that process_ubatch computes, for the threads of graph_compute
+static thread_local uint32_t z6_n_tokens = 0;
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    // Z6 (L28)
+    static const uint32_t z6_n_small = [] {
+        const char * env = getenv("LLAMA_Z6_GRAFI_PICCOLI");
+        const int    n   = env != nullptr ? atoi(env) : 0;
+        if (n > 0) {
+            LLAMA_LOG_INFO("Z6: LLAMA_Z6_GRAFI_PICCOLI: a graph for each number of tokens up to %d\n", n);
+        }
+        return (uint32_t) std::max(0, n);
+    }();
+    if (z6_n_small > 0 && !(moe_cache && moe_cache->borrow_active())) {
+        z6_use_slot(ubatch.n_tokens <= z6_n_small ? ubatch.n_tokens : 0);
     }
 
     auto * res = get_gf_res_prev();
@@ -2152,6 +2356,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = res;
     }
 
+    llama_z6_stage(cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ? "b grafo" : "t grafo");
+
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
@@ -2160,9 +2366,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        if (z6_draft != nullptr && ubatch.n_tokens <= llama_z6_draft::max_tokens) {
+            GGML_ASSERT((z6_draft->n_unknown == 0 || res->z6_reads_slots) && "this graph cannot read the tokens of the draft");
+            z6_draft->target_reads = res->z6_reads_slots;
+        }
     }
 
+    if (z6_wait_h_nextn) {
+        // do not overwrite rows the reader has not consumed yet
+        z6_wait_h_nextn = false;
+        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+
+    llama_z6_stage(cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ? "b ingressi" : "t ingressi");
+    z6_n_tokens = ubatch.n_tokens;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    z6_n_tokens = 0;
+    llama_z6_stage(cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ? "b lanciato" : "t lanciato");
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2286,7 +2506,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
 
-        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+        z6_get_logits(sched.get(), res, logits.data, n_outputs, n_vocab);
     }
 
     // extract embeddings
@@ -2564,10 +2784,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     output_swaps.clear();
     embd_batch_idxs.clear();
+    z6_res_logits = nullptr;
 
     sched_reserve();
 
     bool did_optimize = false;
+
+    const bool z6_is_draft = cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT; // for the stages
+    llama_z6_stage(z6_is_draft ? "b decode" : "t decode");
 
     // handle any pending shifts/copies
     memory_update(false);
@@ -2622,6 +2846,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
+    llama_z6_stage(z6_is_draft ? "b celle" : "t celle");
 
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
@@ -2654,16 +2879,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  state_backend = nullptr;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
-        if (state_src->ev_h_nextn_written_recorded) {
+        if (state_src->ev_h_nextn_written_recorded && cparams.z6_chain > 0 && state_backend != nullptr) {
+            ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get()); // Z6 (L64): the device waits, not the host
+        } else if (state_src->ev_h_nextn_written_recorded) {
             ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
         } else {
             state_src->synchronize();
         }
     }
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
-    if (write_h_nextn && ev_h_nextn_read_recorded) {
-        ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
-    }
+    // Z6: the wait is in process_ubatch, after the inputs are set, which do not have to wait for the draft
+    z6_wait_h_nextn = write_h_nextn && ev_h_nextn_read_recorded;
+    llama_z6_stage(z6_is_draft ? "b righe pronte" : "t righe pronte");
+    bool z6_rows_written = false; // Z6 (L64)
 
     do {
         const auto & ubatch = mctx->get_ubatch();
@@ -2719,6 +2947,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
+        // Z6 (L64): the draft that reads the rows does not wait for what this device computes after them
+        z6_rows_written = write_h_nextn && res->z6_peer_rows;
+        if (z6_rows_written) {
+            z6_peer->put_rows(ubatch.n_tokens, h_nextn_dev);
+            ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+        }
+        if (res->z6_peer_others != nullptr) {
+            z6_peer->launch_others(ubatch.n_tokens);
+        }
+
         // plot the computation graph in dot format (for debugging purposes)
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
@@ -2745,7 +2983,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                if (res->z6_top[0] != nullptr && n_outputs == n_outputs_all) {
+                    z6_res_logits     = res; // Z6 (L48)
+                    z6_logits_fetched = false;
+                } else {
+                    z6_get_logits(sched.get(), res, logits_out, n_outputs, n_vocab);
+                }
             }
         }
 
@@ -2860,7 +3103,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
     }
     if (write_h_nextn) {
-        ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+        if (!z6_rows_written) {
+            ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+        }
         ev_h_nextn_written_recorded = true;
     }
     if (state_src) {
@@ -2919,6 +3164,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 std::swap(out_ids[i], out_ids[j_min]);
 
                 // remember the swaps and apply them lazily upon logits/embeddings access
+                z6_fetch_logits();
+                z6_res_logits = nullptr; // its rows are not swapped
                 output_swaps.push_back({ i, j_min });
             }
 
@@ -3331,6 +3578,8 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    z6_drop_slots();
+
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
@@ -3414,6 +3663,8 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.z6_peer     =*/ z6_peer.get(),
+        /*.z6_draft    =*/ get_z6_draft(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -3424,6 +3675,10 @@ llm_graph_params llama_context::graph_params(
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
     };
+}
+
+void llama_context::sched_z6_split(ggml_backend_t backend, ggml_cgraph * graph, void * user_data) {
+    static_cast<llama_context *>(user_data)->z6_peer->before_split(backend, graph);
 }
 
 void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
@@ -3450,6 +3705,16 @@ ggml_status llama_context::graph_compute(
                    bool   batched) {
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+
+    // Z6 (L26): the CPU computes the experts of the large ubatches, with its own number of threads
+    if (llama_z6_crew_on()) {
+        // Z6 (L27): the crew computes the experts, the CPU backend has only the embeddings: more threads of its own would take the cores of the crew
+        n_threads = 1;
+        tp        = nullptr;
+    } else if (z6_n_tokens > (llama_z6_moe_cpu_rows_all() ? 8 : 32) && llama_z6_moe_cpu_threads() > 0) {
+        n_threads = llama_z6_moe_cpu_threads();
+        tp        = nullptr; // the threadpools of the context have the threads of the other ubatches
+    }
 
     decltype(ggml_threadpool_pause) * pause_fn = nullptr;
 
@@ -3573,6 +3838,43 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (lctx->moe_cache) {
         lctx->moe_cache->flush_uploads(backend);
     }
+
+    return true;
+}
+
+bool llama_context::sched_z6_precarica(ggml_backend_t uploader, ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+
+    const ggml_tensor * node = ggml_graph_n_nodes(graph) > 0 ? ggml_graph_node(graph, 0) : nullptr;
+    if (node == nullptr || node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+        return false;
+    }
+    if (lctx->moe_cache && lctx->moe_cache->z6_direct_io(src)) {
+        return false;
+    }
+
+    const int64_t n_expert    = src->ne[2];
+    const size_t  expert_size = src->nb[2];
+
+    // tutti gli esperti, senza aspettare gli id: quelli nella cache MoE dalla memoria della GPU, gli altri dall'host
+    // la cache non cambia durante un ubatch grande (vedi llama_moe_cache::copy_experts), quindi la scelta fatta ora vale ancora allo split
+    int64_t next = 0;
+    auto carica = [&](int64_t fine) {
+        if (next < fine) {
+            ggml_backend_tensor_set_async(uploader, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (fine - next)*expert_size);
+        }
+    };
+    for (int64_t e = 0; e < n_expert && lctx->moe_cache; ) {
+        const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, n_expert - 1, uploader);
+        if (n == 0) {
+            e++;
+            continue;
+        }
+        carica(e);
+        e   += n;
+        next = e;
+    }
+    carica(n_expert);
 
     return true;
 }
@@ -3899,6 +4201,21 @@ public:
     }
 
     ~llama_io_write_device() {
+        // Z6: di norma commit() e' gia' stato chiamato da state_seq_get_data; qui resta solo il caso di
+        // un'eccezione a meta' scrittura, dove si conserva il comportamento di prima (copia nel distruttore)
+        if (!committed) {
+            commit();
+        }
+    }
+
+    // Z6: esegue le copie sul device e alloca i buffer di appoggio. Ritorna false se l'allocazione su una
+    // GPU fallisce (VRAM esaurita): prima il puntatore nullo non era controllato e ggml_backend_tensor_copy_n
+    // cadeva in segfault. Da un distruttore l'errore non si puo' propagare, per questo e' una funzione a parte.
+    bool commit() {
+        committed = true;
+
+        bool ok = true;
+
         llama_memory_buffers mbufs_new;
 
         for (const auto & winfo : winfos) {
@@ -3965,7 +4282,19 @@ public:
 
                     mbuf_cur.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mbuf_cur.ctx.get(), buft));
 
-                    LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
+                    if (!mbuf_cur.buf) {
+                        // Z6: VRAM esaurita su questo device. Si lascia la voce vuota (buf nullo, nessun tensore)
+                        // cosi' un tentativo seguente rialloca e una lettura trova «memory buffer mismatch» invece
+                        // di un puntatore nullo; il chiamante riceve false e puo' ripiegare sul percorso host.
+                        LLAMA_LOG_ERROR("%s: failed to allocate '%s' buffer %.3f MiB for the device state\n", __func__, ggml_backend_buft_name(buft), mbuf_cur.total_size/1024.0/1024.0);
+
+                        mbuf_cur = llama_memory_buffer();
+
+                        ok = false;
+                        continue;
+                    }
+
+                    LLAMA_LOG_INFO("%s: allocated '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf_cur.total_size/1024.0/1024.0);
                 } else {
                     //LLAMA_LOG_INFO("%s: reallocating tensors in '%s' buffer %.3f MiB\n", __func__, ggml_backend_buft_name(buft), mbuf.total_size/1024.0/1024.0);
 
@@ -3989,6 +4318,8 @@ public:
             std::vector<ggml_tensor *> dsts(mbuf_cur.cpy.begin(), mbuf_cur.cpy.end());
             ggml_backend_tensor_copy_n(srcs.data(), dsts.data(), mbuf_cur.org.size());
         }
+
+        return ok;
     }
 
     void write(const void * src, size_t size) override {
@@ -4024,6 +4355,9 @@ private:
     std::vector<write_info> winfos;
 
     llama_memory_buffers & mbufs;
+
+    // Z6: vero dopo commit(), cosi' il distruttore non ripete le copie
+    bool committed = false;
 };
 
 class llama_io_read_device : public llama_io_read_i {
@@ -4258,8 +4592,11 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
     std::unique_ptr<llama_io_write_i> io;
+    llama_io_write_device * io_dev = nullptr;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-        io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+        auto io_tmp = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
+        io_dev = io_tmp.get();
+        io = std::move(io_tmp);
     } else {
         io = std::make_unique<llama_io_write_host>(dst, size);
     }
@@ -4268,7 +4605,16 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         io->write(&io_magic, sizeof(io_magic));
         io->write(&seq_id, sizeof(seq_id));
 
-        return state_seq_write_data(*io, seq_id, flags);
+        const size_t n = state_seq_write_data(*io, seq_id, flags);
+
+        // Z6: le copie sul device avvengono qui e non nel distruttore, cosi' una VRAM esaurita diventa un
+        // errore (ritorno 0, come gli altri) e non un segfault
+        if (io_dev && !io_dev->commit()) {
+            LLAMA_LOG_ERROR("%s: error saving state: failed to allocate device buffers for seq_id %d\n", __func__, seq_id);
+            return 0;
+        }
+
+        return n;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
@@ -5101,6 +5447,34 @@ float * llama_get_logits(llama_context * ctx) {
     ctx->synchronize();
 
     return ctx->get_logits();
+}
+
+bool llama_z6_draft_init(const llama_context * ctx_dft, int32_t n) {
+    return ctx_dft->z6_draft_init(n);
+}
+
+int32_t llama_z6_draft_decode(llama_context * ctx_dft, const llama_batch_ext * batch, int32_t n) {
+    return ctx_dft->z6_draft_decode(*batch, n);
+}
+
+bool llama_z6_draft_get(const llama_context * ctx_dft, llama_token * tokens, int32_t n) {
+    return ctx_dft->get_z6_draft()->get(tokens, n);
+}
+
+bool llama_z6_draft_use(llama_context * ctx_dft, int32_t n) {
+    return ctx_dft->z6_draft_use(n);
+}
+
+bool llama_z6_get_top_ith(llama_context * ctx, int32_t i, int32_t k, std::vector<std::pair<llama_token, float>> & res) {
+    return ctx->z6_get_top_ith(i, k, res);
+}
+
+bool llama_z6_first_wait(llama_context * ctx) {
+    return ctx->z6_first_wait();
+}
+
+bool llama_z6_first_get_ith(llama_context * ctx, int32_t i, int32_t k, std::vector<std::pair<llama_token, float>> & res) {
+    return ctx->z6_first_get_ith(i, k, res);
 }
 
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {

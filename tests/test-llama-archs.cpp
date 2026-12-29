@@ -282,6 +282,7 @@ static bool host_experts_test(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_INKLING2_LOOP:
+        case LLM_ARCH_NEMOCHONK: // Z6 (L11): with LLAMA_Z6_INSTRADA_PRIMA=1 the MoE cache also changes the order of its graph
             return true;
         default:
             return false;
@@ -1243,10 +1244,13 @@ static bool check_causal_attn_toggle(
 
 // speculative decoding: each step decodes a token and 0 to n_draft_max drafts, then rejects the drafts
 // the logits of the token must match a decode without drafts
-static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref,
+        const size_t moe_cache_size, const float moe_cache_cpu_share) {
     const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_tokens    = tokens.size();
-    const uint32_t n_draft_max = 2;
+    // Z6: LLAMA_Z6_RITORNO=N also checks drafts as long as those of the n-gram drafters
+    const char * env = getenv("LLAMA_Z6_RITORNO");
+    const uint32_t n_draft_max = env != nullptr && atoi(env) > 2 ? atoi(env) : 2;
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx           = 0;
@@ -1254,6 +1258,13 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     ctx_params.n_threads_batch = 4;
     ctx_params.n_ubatch        = 64;
     ctx_params.n_rs_seq        = n_draft_max;
+    if (moe_cache_size > 0) {
+        // Z6: with the MoE cache too, it is only used for small ubatches and experts that are not in host memory need it
+        // the cache holds the experts of a whole ubatch, it grows with the drafts
+        ctx_params.moe_cache_size      = moe_cache_size*(n_draft_max + 2)/4;
+        ctx_params.moe_cache_cpu_share = moe_cache_cpu_share;
+        ctx_params.n_ubatch            = n_draft_max + 2;
+    }
 
     llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
     if (!lctx) {
@@ -1619,6 +1630,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 if (devices_meta.size() > 1) {
                     dev_configs.emplace_back(devices_meta, "MoE cache, layer split", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 1536*1024*devices_meta.size());
                     max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                    // Z6: with a CPU share too, whose lookups LLAMA_Z6_LOOKUP_GRAFO_MULTI=1 puts in the graph on more devices
+                    dev_configs.emplace_back(devices_meta, "MoE cache, layer split, CPU share", LLAMA_SPLIT_MODE_LAYER, host_experts_overrides, 2304*1024*devices_meta.size(), 0.5f);
+                    max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 }
             }
         }
@@ -1680,6 +1694,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     continue;
                 }
                 const llama_model_tensor_buft_override * overrides = dc.experts;
+                // Z6: the budgets above are for the 288 KiB experts of deepseek2, the ones of nemochonk have 1152 KiB: without room for the experts
+                // of a ubatch the cache is silently not used
+                const size_t moe_cache_size = dc.moe_cache_size*(arch == LLM_ARCH_NEMOCHONK ? 4 : 1);
 
                 // print test config first; should anything fail during model loading or inference, at least we know which test case caused it
                 LOG(template_row_cfg.c_str(), llama_arch_name(arch), dc.label.c_str(), config_name.c_str());
@@ -1704,7 +1721,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
-                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                        model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, moe_cache_size, dc.moe_cache_cpu_share);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
@@ -1763,8 +1780,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
-                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
-                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT ||
+                                 arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev, moe_cache_size, dc.moe_cache_cpu_share);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
@@ -1785,7 +1803,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         GGML_ASSERT(file != nullptr);
 
                         {
-                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_cpu_share);
+                            auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, moe_cache_size, dc.moe_cache_cpu_share);
                             const std::vector<float> logits_roundtrip = get_logits(
                                 model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
                             status_roundtrip = "\033[1;32mOK\033[0m";

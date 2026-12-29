@@ -194,6 +194,9 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // Z6 (L70): a token at position p sees the first p + 1 cells and no others: one sequence, a causal mask, the cells in the order of their positions
+    bool in_order() const;
+
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
@@ -431,6 +434,8 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+
+    bool in_order() const; // Z6 (L70)
 
     ggml_type type_k() const;
     ggml_type type_v() const;

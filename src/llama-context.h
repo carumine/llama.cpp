@@ -19,6 +19,8 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_z6_peer;
+struct llama_z6_draft;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -86,6 +88,12 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    // Z6 (L48): see llama_z6_get_top_ith
+    bool z6_get_top_ith(int32_t i, int32_t k, std::vector<std::pair<llama_token, float>> & res) const;
+    // Z6 (L64): see llama_z6_first_wait
+    bool z6_first_wait() const;
+    bool z6_first_get_ith(int32_t i, int32_t k, std::vector<std::pair<llama_token, float>> & res) const;
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -98,6 +106,12 @@ struct llama_context {
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+
+    // Z6 (L50): see llama_z6_draft_init, on the context of the draft
+    bool    z6_draft_init(int32_t n) const;
+    int32_t z6_draft_decode(const llama_batch_ext & batch, int32_t n);
+    bool    z6_draft_use(int32_t n) const;
+    llama_z6_draft * get_z6_draft() const { return cparams.ctx_state_src != nullptr ? cparams.ctx_state_src->z6_draft.get() : z6_draft.get(); }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -338,8 +352,12 @@ private:
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
 
+    // Z6 (L9): carica in anticipo tutti gli esperti di src, vedi GGML_Z6_PRECARICA
+    static bool sched_z6_precarica(ggml_backend_t uploader, ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
+    static void sched_z6_split(ggml_backend_t backend, ggml_cgraph * graph, void * user_data); // Z6 (L38)
 
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
@@ -368,6 +386,7 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    std::unique_ptr<llama_z6_peer> z6_peer; // Z6 (L38)
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
@@ -491,6 +510,26 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // Z6 (L48): the last graph if the host has those of its logits that a top-k can need, the others only after z6_fetch_logits()
+    const llm_graph_result * z6_res_logits = nullptr;
+    bool z6_logits_fetched = false;
+
+    void z6_fetch_logits();
+
+    // Z6 (L28), LLAMA_Z6_GRAFI_PICCOLI=N: the ubatches of 1..N tokens have a scheduler and a graph for each number of tokens, so a draft of another
+    // length neither builds the graph again nor makes the device backend capture it again. These schedulers are children of the main one: their
+    // graphs are in its compute buffers, and one at a time is computed. sched, gf_res_prev and gf_res_prev_active are those in use
+    struct z6_graphs {
+        ggml_backend_sched_ptr sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result * gf_res_prev_active = nullptr;
+    };
+    std::vector<z6_graphs> z6_slots; // [number of tokens], 0 = the main scheduler
+    uint32_t               z6_slot = 0;
+
+    void z6_use_slot(uint32_t n);
+    void z6_drop_slots(); // back to the main scheduler alone
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -516,10 +555,12 @@ private:
     ggml_tensor *           h_nextn_dev = nullptr;
     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
     ggml_backend_t          h_nextn_backend = nullptr;
+    std::unique_ptr<llama_z6_draft> z6_draft; // Z6 (L49): on the same device
     ggml_backend_event_ptr  ev_h_nextn_written;
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+    bool z6_wait_h_nextn             = false; // Z6: the next graph has to wait for ev_h_nextn_read
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
