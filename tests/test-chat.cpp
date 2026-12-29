@@ -3077,6 +3077,26 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reconstruction()
             .run();
 
+        // A restricted tool choice keeps only the allowed tools in the grammar, whether a call is required or not
+        for (auto mode : { COMMON_CHAT_TOOL_CHOICE_AUTO, COMMON_CHAT_TOOL_CHOICE_REQUIRED }) {
+            auto tmpls = read_templates("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja");
+
+            common_chat_templates_inputs inputs;
+            inputs.messages            = { message_user };
+            inputs.tools               = { special_function_tool, special_function_tool_with_optional_param };
+            inputs.tool_choice         = mode;
+            inputs.tool_choice.allowed = { special_function_tool_with_optional_param.name };
+
+            const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+            if (params.grammar.find("special_function_with_opt") == std::string::npos ||
+                params.grammar.find("\"special_function[ARGS]") != std::string::npos ||
+                params.grammar.find("tool-0") != std::string::npos) {
+                LOG_ERR("Unexpected grammar: %s\n", params.grammar.c_str());
+                common_log_flush(common_log_main());
+                throw std::runtime_error("the grammar does not follow the allowed tools");
+            }
+        }
+
         tst.test(
                "[THINK]I need to output the invoice details in JSON[/THINK]"
                "```json\n"

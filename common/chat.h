@@ -474,6 +474,7 @@ class common_chat_session {
     bool                                grammar_lazy = false;
     std::vector<common_grammar_trigger> grammar_triggers;
     std::set<llama_token>               preserved_tokens;
+    std::set<llama_token>               forbidden_tokens; // what opens a tool call, when tool_choice is "none"
     std::vector<std::string>            stops;
     std::string                         generation_prompt_text;
     std::string                         thinking_start;

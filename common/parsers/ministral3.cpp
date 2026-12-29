@@ -89,6 +89,9 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
                 const auto & function = tool.at("function");
                 std::string  name     = function.at("name");
+                if (!inputs.tool_choice.allows(name)) {
+                    return;
+                }
                 const auto   schema   = common_chat_tool_parameters(function);
 
                 tool_choice |=

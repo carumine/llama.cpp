@@ -18,6 +18,7 @@
 #include "peg-parser.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -2176,6 +2177,18 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
 
     delimiters = std::move(applied.message_delimiters);
 
+    // with tool_choice "none" the output is parsed as content only, so a call would come out as plain text: forbid the tokens that open one
+    if (vocab && !inputs.tools.empty() && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE && inputs.grammar.empty()) {
+        auto with_tools        = inputs;
+        with_tools.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+        for (const auto & trigger : common_chat_templates_apply(tmpls, with_tools).grammar_triggers) {
+            const auto ids = trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD ? common_tokenize(vocab, trigger.value, false, true) : std::vector<llama_token>();
+            if (ids.size() == 1) {
+                forbidden_tokens.insert(ids[0]);
+            }
+        }
+    }
+
     if (vocab) {
         common_params_sampling resolved;
         resolved.grammar_lazy = applied.grammar_lazy;
@@ -2208,6 +2221,9 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
     sampling.grammar_lazy      = grammar_lazy;
     sampling.generation_prompt = generation_prompt_text;
     sampling.preserved_tokens.insert(preserved_tokens.begin(), preserved_tokens.end());
+    for (const auto token : forbidden_tokens) {
+        sampling.logit_bias.push_back({ token, -INFINITY });
+    }
     sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), grammar_triggers.begin(), grammar_triggers.end());
 }
 
