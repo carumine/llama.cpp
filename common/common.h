@@ -305,6 +305,8 @@ struct common_params_sampling {
     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
+    int32_t                   anticopia = -1;                  // Z6: modo chiesto dalla richiesta, -1 = LLAMA_Z6_ANTICOPIA (anticopia.h)
+    std::string               anticopia_messaggio;             // Z6: frase della deviazione, vuota = quella dell'ambiente
 
     bool backend_sampling = false;
 
@@ -1416,7 +1418,9 @@ struct common_prompt_checkpoint {
             llama_pos pos_min,
             llama_pos pos_max);
 
-    void update_tgt(
+    // Z6: ritorna false solo con LLAMA_STATE_SEQ_FLAGS_ON_DEVICE, se i buffer sul device non si possono
+    // allocare (data_tgt resta vuoto); senza quel flag un errore ferma il programma come prima
+    bool update_tgt(
             llama_context * ctx,
             llama_seq_id seq_id,
             llama_state_seq_flags flags);

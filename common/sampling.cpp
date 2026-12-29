@@ -1,5 +1,8 @@
 #include "sampling.h"
 
+#include "../src/llama-ext.h"
+
+#include "anticopia.h"
 #include "common.h"
 #include "fit.h"
 #include "log.h"
@@ -12,6 +15,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -109,6 +113,160 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// il massimo di ognuno degli n blocchi di 64 valori, con i thread degli esperti (llama_z6_crew_run); un NaN non conta. false se non ci sono
+static bool common_massimi_64(const float * x, int32_t n, std::vector<float> & res) {
+    struct lavoro {
+        const float * x;
+        int32_t       n;
+        float       * res;
+    };
+    res.resize(n);
+    lavoro l = { x, n, res.data() };
+    return llama_z6_crew_run([](void * arg, int ith, int nth) {
+        const auto & l = *(const lavoro *) arg;
+        typedef float v16 __attribute__((vector_size(64), aligned(4)));
+        const int32_t primo  = (int64_t) l.n*ith/nth;
+        const int32_t ultimo = (int64_t) l.n*(ith + 1)/nth;
+        for (int32_t b = primo; b < ultimo; b++) {
+            const v16 * v = (const v16 *) (l.x + (int64_t) b*64);
+            v16 m;
+            for (int j = 0; j < 16; j++) {
+                m[j] = -INFINITY;
+            }
+            for (int j = 0; j < 4; j++) {
+                m = v[j] > m ? v[j] : m;
+            }
+            float r = m[0];
+            for (int j = 1; j < 16; j++) {
+                r = m[j] > r ? m[j] : r;
+            }
+            l.res[b] = r;
+        }
+    }, &l);
+}
+
+void common_primi_k(const float * logits, int32_t n, int32_t k, std::vector<llama_token_data> & res) {
+    GGML_ASSERT(k > 0 && k < n);
+    const auto comp = [](const llama_token_data & a, const llama_token_data & b) { return a.logit > b.logit; };
+
+    // le stesse mosse di std::partial_sort: un heap dei primi k, poi entra chi supera il più basso, e in fondo l'ordinamento dell'heap
+    res.resize(k + 1);
+    for (int32_t i = 0; i < k; i++) {
+        res[i] = { i, logits[i], 0.0f };
+    }
+    std::make_heap(res.begin(), res.begin() + k, comp);
+
+    const auto prova = [&](int32_t i) {
+        if (logits[i] > res[0].logit) {
+            res[k] = { i, logits[i], 0.0f };
+            std::pop_heap(res.begin(), res.end(), comp);
+        }
+    };
+
+    // Z6 (L44): LLAMA_Z6_SCELTA_SQUADRA=1: il massimo di ogni blocco di 64 lo trovano i thread degli esperti, fermi in questo momento; il resto non cambia
+    static const bool squadra = [] {
+        const char * env = getenv("LLAMA_Z6_SCELTA_SQUADRA");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    static thread_local std::vector<float> massimi;
+    const bool pronti = squadra && common_massimi_64(logits + k, (n - k)/64, massimi);
+
+    int32_t i = k;
+    for (; i + 64 <= n; i += 64) {
+        const float soglia = res[0].logit;
+        int32_t sopra = 0;
+        if (pronti) {
+            sopra = massimi[(i - k)/64] > soglia;
+        } else {
+            for (int32_t j = 0; j < 64; j++) {
+                sopra |= logits[i + j] > soglia;
+            }
+        }
+        for (int32_t j = 0; sopra && j < 64; j++) {
+            prova(i + j);
+        }
+    }
+    for (; i < n; i++) {
+        prova(i);
+    }
+
+    std::sort_heap(res.begin(), res.begin() + k, comp);
+    res.resize(k);
+}
+
+// Z6 (L48): gli stessi, dai soli candidati che le schede hanno mandato alla RAM. A parità di logit viene prima l'id più basso
+// primi: solo quelli dei token di LLAMA_Z6_TESTA_PRIMA (L64)
+static bool common_primi_k_schede(llama_context * ctx, int32_t idx, int32_t k, std::vector<llama_token_data> & res, bool primi = false) {
+    static thread_local std::vector<std::pair<llama_token, float>> cand;
+    if (!(primi ? llama_z6_first_get_ith(ctx, idx, k, cand) : llama_z6_get_top_ith(ctx, idx, k, cand)) || (int32_t) cand.size() < k) {
+        return false;
+    }
+    std::partial_sort(cand.begin(), cand.begin() + k, cand.end(), [](const auto & a, const auto & b) {
+        return a.second > b.second || (a.second == b.second && a.first < b.first);
+    });
+    res.resize(k);
+    for (int32_t i = 0; i < k; i++) {
+        res[i] = { cand[i].first, cand[i].second, 0.0f };
+    }
+    if (primi) {
+        return true;
+    }
+
+    static const bool prova = [] {
+        const char * env = getenv("LLAMA_Z6_CANDIDATI");
+        return env != nullptr && atoi(env) == 2;
+    }();
+    if (prova) {
+        std::vector<llama_token_data> altri;
+        common_primi_k(llama_get_logits_ith(ctx, idx), llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))), k, altri);
+        for (int32_t i = 0; i < k; i++) {
+            GGML_ASSERT(altri[i].logit == res[i].logit && "LLAMA_Z6_CANDIDATI: i candidati delle schede non sono i primi k");
+            const bool pari = (i > 0 && altri[i - 1].logit == altri[i].logit) || (i + 1 < k && altri[i + 1].logit == altri[i].logit) || i + 1 == k;
+            GGML_ASSERT((altri[i].id == res[i].id || pari) && "LLAMA_Z6_CANDIDATI: i candidati delle schede non sono i primi k");
+        }
+    }
+    return true;
+}
+
+static int scelta_veloce_modo() {
+    static const int modo = [] {
+        const char * env = getenv("LLAMA_Z6_SCELTA_VELOCE");
+        return env ? atoi(env) : 0;
+    }();
+    return modo; // 2: controlla ogni scelta contro std::partial_sort, solo per le prove
+}
+
+// quanti candidati bastano alla catena: il k del top-k se prima di lui nessuno cambia i logit, altrimenti 0 (servono tutti)
+static int32_t scelta_veloce_k(const common_params_sampling & params, bool ha_bias) {
+    if (scelta_veloce_modo() <= 0 || params.mirostat != 0 || ha_bias) {
+        return 0;
+    }
+    for (const auto tipo : params.samplers) {
+        switch (tipo) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (params.penalty_last_n != 0 && (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (params.dry_multiplier != 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (params.top_n_sigma > 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                return params.top_k <= 128 ? std::max(0, params.top_k) : 0; // oltre 128 il top-k ordina in un altro modo
+            default:
+                return 0;
+        }
+    }
+    return 0;
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -125,13 +283,24 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // Z6 (LLAMA_Z6_ANTICOPIA): vuota se la guardia è spenta
+    std::optional<common_anticopia> anticopia;
+
+    // Z6 (L19): vedi scelta_veloce_k
+    int32_t scelta_k = 0;
+
     void reset() {
         prev.clear();
+
+        if (anticopia) {
+            anticopia->azzera();
+        }
 
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    // k > 0: solo i k candidati più alti, già in ordine
+    void set_logits(struct llama_context * ctx, int idx, int32_t k = 0) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -154,8 +323,27 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
+            if (k > 0 && k < n_vocab && common_primi_k_schede(ctx, idx, k, cur)) {
+                cur_p = { cur.data(), cur.size(), -1, true };
+                return;
+            }
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
+            if (k > 0 && k < n_vocab) {
+                common_primi_k(logits, n_vocab, k, cur);
+                cur_p = { cur.data(), cur.size(), -1, true };
+                if (scelta_veloce_modo() == 2) {
+                    std::vector<llama_token_data> tutti(n_vocab);
+                    for (llama_token id = 0; id < n_vocab; id++) {
+                        tutti[id] = { id, logits[id], 0.0f };
+                    }
+                    std::partial_sort(tutti.begin(), tutti.begin() + k, tutti.end(), [](const auto & a, const auto & b) { return a.logit > b.logit; });
+                    for (int32_t i = 0; i < k; i++) {
+                        GGML_ASSERT(cur[i].id == tutti[i].id && "LLAMA_Z6_SCELTA_VELOCE: candidati diversi da std::partial_sort");
+                    }
+                }
+                return;
+            }
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -319,13 +507,26 @@ struct common_sampler * common_sampler_init(
         }
     }
 
+    // Z6 (LLAMA_Z6_ANTICOPIA): la guardia chiude il ragionamento con rbudget, che quindi serve anche senza un tetto di token
+    std::optional<common_anticopia> anticopia;
+    llama_tokens budget_forced = params.reasoning_budget_forced;
+    if (const auto pa = common_anticopia_get_params(params.anticopia, params.anticopia_messaggio); pa.guardia() && !params.reasoning_budget_start.empty() && !budget_forced.empty()) {
+        anticopia.emplace(vocab, pa, params.reasoning_budget_start, params.reasoning_budget_end,
+                pa.devia() ? common_tokenize(vocab, pa.messaggio, false, true) : llama_tokens{});
+        // senza un tetto di token la chiusura forzata è solo della guardia: se è il tag nudo, davanti va la sua frase
+        if (params.reasoning_budget_tokens < 0 && budget_forced == params.reasoning_budget_end.front()) {
+            budget_forced = common_tokenize(vocab, pa.chiusura, false, true);
+            budget_forced.insert(budget_forced.end(), params.reasoning_budget_end.front().begin(), params.reasoning_budget_end.front().end());
+        }
+    }
+
     // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || anticopia)) {
         rbudget = common_reasoning_budget_init(
             vocab,
             {params.reasoning_budget_start},
             params.reasoning_budget_end,
-            params.reasoning_budget_forced,
+            budget_forced,
             params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
 
         for (const auto & token : prefill_tokens) {
@@ -348,6 +549,7 @@ struct common_sampler * common_sampler_init(
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
         }
     }
+    const int32_t scelta_k = scelta_veloce_k(params, !samplers.empty()); // Z6 (L19)
 
     if (params.mirostat == 0) {
 
@@ -449,6 +651,8 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .anticopia = */ std::move(anticopia),
+        /* .scelta_k  = */ scelta_k,
     };
 
     return result;
@@ -513,6 +717,21 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     llama_sampler_accept(gsmpl->chain, token);
 
     gsmpl->prev.push_back(token);
+
+    if (gsmpl->anticopia) {
+        if (!is_generated) {
+            gsmpl->anticopia->accetta_prompt(token);
+        } else {
+            const float quota = gsmpl->anticopia->copertura();
+            const auto  esito = gsmpl->anticopia->accetta_generato(token);
+            if (esito == common_anticopia::DEVIA) {
+                LOG_INF("anticopia: ragionamento deviato dopo %zu token, ricopiato per il %.0f%%\n", gsmpl->anticopia->n_blocco(), 100.0f * quota);
+            } else if (esito == common_anticopia::CHIUDI && common_reasoning_budget_force(gsmpl->rbudget)) {
+                gsmpl->anticopia->chiusa();
+                LOG_INF("anticopia: ragionamento chiuso dopo %zu token, ricopiato per il %.0f%%\n", gsmpl->anticopia->n_blocco(), 100.0f * quota);
+            }
+        }
+    }
 }
 
 void common_sampler_reset(struct common_sampler * gsmpl) {
@@ -533,6 +752,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .anticopia = */ gsmpl->anticopia,
+        /* .scelta_k  = */ gsmpl->scelta_k,
     };
 }
 
@@ -554,6 +775,8 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
+    dst->anticopia  = src->anticopia;
+    dst->scelta_k   = src->scelta_k;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -624,7 +847,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    // Z6 (L19): servono tutti i candidati a chi li cambia prima della catena
+    const bool tutti = (grammar_first && grammar_should_apply(gsmpl)) || (gsmpl->anticopia && gsmpl->anticopia->devia_ora()) ||
+        (rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING);
+
+    gsmpl->set_logits(ctx, idx, tutti ? 0 : gsmpl->scelta_k);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -650,6 +877,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
+
+    if (gsmpl->anticopia) {
+        gsmpl->anticopia->applica(&cur_p);
+    }
 
     if (grammar_first && grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr, &cur_p);
@@ -681,6 +912,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     gsmpl->set_logits(ctx, idx);
 
     llama_sampler_apply(rbudget,  &cur_p);
+
+    if (gsmpl->anticopia) {
+        gsmpl->anticopia->applica(&cur_p);
+    }
 
     if (grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr,  &cur_p);
@@ -727,6 +962,42 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     return result;
+}
+
+bool common_sampler_z6_guess(const struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft,
+        int32_t & n_accepted, llama_token & id_last) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1);
+    const int32_t k = gsmpl->scelta_k;
+    // chi cambia i candidati prima della catena ha bisogno di tutti
+    if (k <= 0 || (gsmpl->anticopia && gsmpl->anticopia->devia_ora()) ||
+            (gsmpl->rbudget && common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING)) {
+        return false;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    // la copia ha lo stato del generatore di numeri casuali: a parità di candidati sceglie gli stessi token
+    // la grammatica non si guarda: se rifiuta il token, la scelta vera sarà un'altra
+    llama_sampler_ptr chain(llama_sampler_clone(gsmpl->chain));
+    std::vector<llama_token_data> cur;
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        if (!common_primi_k_schede(ctx, idxs[i], k, cur, true)) {
+            return false;
+        }
+        llama_token_data_array cur_p = { cur.data(), cur.size(), -1, true };
+        llama_sampler_apply(chain.get(), &cur_p);
+        if (cur_p.selected < 0) {
+            return false;
+        }
+        const llama_token id = cur_p.data[cur_p.selected].id;
+        llama_sampler_accept(chain.get(), id);
+        if (i < draft.size() && draft[i] == id && !llama_vocab_is_eog(vocab, id)) {
+            continue;
+        }
+        n_accepted = (int32_t) i;
+        id_last    = id;
+        return !llama_vocab_is_eog(vocab, id);
+    }
+    return false;
 }
 
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {

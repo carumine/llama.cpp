@@ -34,6 +34,15 @@
 
 struct common_sampler;
 
+// Z6 (L64, LLAMA_Z6_TESTA_PRIMA): i token che common_sampler_sample_and_accept_n sceglierebbe se i candidati fossero solo quelli che arrivano prima degli
+// altri (llama_z6_first_wait): quanti ne accetta della bozza e l'ultimo, quello del modello. gsmpl resta com'è. false: non si può dire, o la risposta è finita
+bool common_sampler_z6_guess(const struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft,
+        int32_t & n_accepted, llama_token & id_last);
+
+// Z6 (L19, LLAMA_Z6_SCELTA_VELOCE=1): i k candidati più alti di n logit, in ordine: gli stessi, anche a pari merito, che lascia
+// std::partial_sort su un vettore con tutti i candidati, senza scriverlo. 0 < k < n
+void common_primi_k(const float * logits, int32_t n, int32_t k, std::vector<llama_token_data> & res);
+
 // llama_sampler API overloads
 
 // note: can mutate params in some cases
