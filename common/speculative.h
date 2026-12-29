@@ -92,6 +92,24 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
+// Z6 (L50, L51): LLAMA_Z6_CATENA, for one sequence. All the work of the draft between two batches of the target is one graph, which may end after the target
+// has started: then the tokens that common_speculative_draft gives are only placeholders
+// true if the next batch of the target must be the one of the last draft: its last known token, then the draft
+bool common_speculative_z6_chained(const common_speculative * spec);
+// after llama_process of that batch: the tokens in place of the placeholders, nullptr if the draft gave the right ones. The batch for
+// common_speculative_process must have them
+const llama_tokens * common_speculative_z6_resolve(common_speculative * spec);
+// before any other batch of the target, and before the memory of the draft is read: puts there the tokens that the target has accepted
+void common_speculative_z6_flush(common_speculative * spec);
+// the batch of the last draft was not computed
+void common_speculative_z6_drop(common_speculative * spec);
+
+// Z6 (L64): after common_speculative_process, while the target still computes its logits: launches the next draft as if the target had accepted n_accepted
+// tokens and then id_last (see common_sampler_z6_guess). common_speculative_draft takes it if that was right, or starts again
+void common_speculative_z6_guess(common_speculative * spec, llama_seq_id seq_id, int32_t n_accepted, llama_token id_last);
+// true if that draft waits for common_speculative_draft: until then the memory of the draft must not change
+bool common_speculative_z6_guessed(const common_speculative * spec);
+
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 

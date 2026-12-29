@@ -2210,6 +2210,11 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    // Z6 (L18): LLAMA_Z6_RITORNO=N lets the n-gram drafters that run before a draft model reject up to N tokens without a checkpoint,
+    // need_n_rs_seq() only covers the drafts of the draft model
+    if (const char * env = getenv("LLAMA_Z6_RITORNO")) {
+        cparams.n_rs_seq = std::max(cparams.n_rs_seq, (uint32_t) std::max(0, atoi(env)));
+    }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;
@@ -2916,12 +2921,12 @@ void common_prompt_checkpoint::update_pos(
     this->pos_max  = pos_max;
 }
 
-void common_prompt_checkpoint::update_tgt(
+bool common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
         llama_state_seq_flags flags) {
     if (ctx == nullptr) {
-        return;
+        return true;
     }
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
@@ -2930,8 +2935,16 @@ void common_prompt_checkpoint::update_tgt(
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
     if (n != ckpt_size) {
+        // Z6: con ON_DEVICE il contesto ritorna 0 se la VRAM per la copia manca: errore recuperabile,
+        // il chiamante puo' rifare il salvataggio sull'host. Senza il flag si ferma come prima.
+        if (n == 0 && (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
+            data_tgt.clear();
+            return false;
+        }
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
+
+    return true;
 }
 
 void common_prompt_checkpoint::update_dft(

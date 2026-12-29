@@ -21,6 +21,7 @@ struct llama_cparams {
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+    int32_t  z6_chain           = 0; // Z6 (L50): tokens that this batch of the MTP draft drafts in one graph, see llama_z6_draft
 
     float rope_freq_base;
     float rope_freq_scale;

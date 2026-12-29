@@ -216,6 +216,14 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // Z6 (L50, L51): see common_speculative_z6_resolve
+    virtual const llama_tokens * z6_resolve() { return nullptr; }
+    virtual void z6_flush() {}
+    virtual void z6_drop() {}
+    virtual bool z6_chained() const { return false; }
+    virtual void z6_guess(llama_seq_id /*seq_id*/, int32_t /*n_accepted*/, llama_token /*id_last*/) {} // Z6 (L64)
+    virtual bool z6_guessed() const { return false; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -2024,6 +2032,43 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // Z6 (L50, L51): LLAMA_Z6_CATENA: one graph for all that the draft does between two batches of the target, see llama_z6_draft_init. With one sequence.
+    // The tokens of a batch of the target are not processed after it: the next graph stores those that it has accepted, then drafts
+    struct z6_chain_state {
+        int32_t n = 0; // drafts of a graph, 0: off
+
+        bool drafted  = false; // the next batch of the target is that of the last graph
+        bool waiting  = false; // its tokens are in the last graph, the host may not know them yet
+        bool verified = false; // the batch has been computed, its accepted tokens are not in the memory of the draft
+
+        llama_seq_id seq = 0;
+        llama_pos    pos = 0; // of the first token of the batch
+        std::vector<llama_token> tokens; // the tokens of the batch after the first one
+        int32_t      n_accepted = 0;
+
+        // where the state of the last token of the target is: its row on the device until the next batch of the target (-1: not there), pending_h
+        int32_t row     = -1;
+        bool    on_host = true;
+
+        int32_t row_drafted = -1; // the row that the last graph has read
+    };
+    z6_chain_state chain;
+
+    // Z6 (L64): LLAMA_Z6_TESTA_PRIMA: a graph launched before the host knew what the target would accept. The state above does not change until draft()
+    // takes it, only the memory of the draft has its tokens
+    struct z6_guess_state {
+        bool         active     = false;
+        llama_seq_id seq        = 0;
+        llama_pos    pos0       = 0;
+        llama_token  id_last    = 0;
+        int32_t      n_accepted = 0;
+        int32_t      row        = 0;
+
+        int64_t n_right = 0;
+        int64_t n_wrong = 0;
+    };
+    z6_guess_state guess;
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2111,9 +2156,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        // Z6 (L50)
+        const char * env = getenv("LLAMA_Z6_CATENA");
+        if (env != nullptr && atoi(env) > 0) {
+            if (dev_rows && n_seq == 1 && this->params.p_min <= 0.0f && getenv("LLAMA_Z6_BOZZA_SOGLIE") == nullptr && llama_z6_draft_init(ctx_dft, this->n_max)) {
+                chain.n = this->n_max;
+            }
+            LOG_INF("Z6: LLAMA_Z6_CATENA=%s: %s\n", env, chain.n > 0 ? "the draft computes its tokens in one graph" : "not with these parameters or devices");
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
+        if (guess.n_right + guess.n_wrong > 0) {
+            LOG_INF("Z6: LLAMA_Z6_TESTA_PRIMA: %lld drafts launched before the end of the head, %lld of them for nothing\n",
+                    (long long) (guess.n_right + guess.n_wrong), (long long) guess.n_wrong);
+        }
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2162,6 +2220,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t n_tokens = batch_in.size();
+
+        if (chain.drafted) { // Z6 (L50)
+            GGML_ASSERT(!chain.waiting && n_tokens <= chain.n + 1 && batch_in.tokens[0].seq_id == chain.seq && batch_in.tokens[0].pos[0] == chain.pos);
+            chain.drafted    = false;
+            chain.verified   = true;
+            chain.n_accepted = 0;
+            chain.row        = 0;
+            verify_row0[chain.seq]   = 0;
+            verify_h_rows[chain.seq] = n_tokens;
+            return true;
+        }
 
         // remember the first and last batch index for each sequence
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
@@ -2279,9 +2348,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             verify_h_rows[seq_id] = h_rows;
 
             if (dev_rows) {
+                llama_z6_stage("recupero lanciato");
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
                 verify_row0[seq_id] = h_offset;
                 llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
+                chain.row     = h_offset + h_rows - 1; // Z6 (L50)
+                chain.on_host = true;
                 continue;
             }
 
@@ -2299,14 +2371,178 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // Z6 (L50): the tokens that the last batch of the target has accepted, but not the last one, go to the batch
+    void z6_chain_add_accepted(int32_t n_accepted) {
+        for (int32_t i = 0; chain.verified && i < n_accepted; ++i) {
+            const int32_t idx = batch.add(chain.tokens[i], chain.pos + 1 + i, chain.seq, false);
+            batch.set_embd_state_row(idx, i);
+        }
+    }
+
+    // Z6 (L50): the graph of all the drafts after id_last, whose state is in the row of the device
+    void z6_chain_launch(llama_seq_id seq_id, llama_token id_last, llama_pos pos0, int32_t n_accepted, int32_t row) {
+        auto * ctx_dft = params.ctx_dft;
+        batch.clear();
+        z6_chain_add_accepted(n_accepted);
+        for (int32_t i = 0; i < chain.n; ++i) {
+            const int32_t idx = batch.add(i == 0 ? id_last : 0, pos0 + i, seq_id, false);
+            batch.set_embd_state_row(idx, row);
+        }
+        const int32_t rc = llama_z6_draft_decode(ctx_dft, batch.get(), chain.n);
+        if (rc != 0) {
+            throw std::runtime_error("LLAMA_Z6_CATENA: the graph of the draft failed, rc = " + std::to_string(rc));
+        }
+        // the keys and the values of the last token are those that process() would compute, those of the drafts are not
+        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pos0 + 1, -1);
+    }
+
+    // Z6 (L64)
+    void z6_guess(llama_seq_id seq_id, int32_t n_accepted, llama_token id_last) override {
+        if (chain.n == 0 || guess.active || !chain.verified || chain.waiting || chain.drafted || seq_id != chain.seq || n_accepted < 0 ||
+                n_accepted > (int32_t) chain.tokens.size() || n_accepted >= verify_h_rows[seq_id]) {
+            return;
+        }
+        guess.active     = true;
+        guess.seq        = seq_id;
+        guess.pos0       = chain.pos + 1 + n_accepted;
+        guess.id_last    = id_last;
+        guess.n_accepted = n_accepted;
+        guess.row        = verify_row0[seq_id] + n_accepted;
+        z6_chain_launch(seq_id, id_last, guess.pos0, n_accepted, guess.row);
+    }
+
+    bool z6_guessed() const override {
+        return guess.active;
+    }
+
+    // Z6 (L64): the guess was wrong or nobody needs it: the memory of the draft as before it. Its graph goes on, but nobody reads what it computes
+    void z6_unguess() {
+        if (!guess.active) {
+            return;
+        }
+        guess.active = false;
+        guess.n_wrong++;
+        llama_memory_seq_rm(llama_get_memory(params.ctx_dft), guess.seq, chain.pos + 1, -1);
+    }
+
+    // Z6 (L50): all the drafts with one graph, false if it cannot
+    bool z6_chain_draft(common_speculative_draft_params & dp, llama_seq_id seq_id) {
+        // the graph takes the argmax: with --spec-draft-sampling greedy the target verifies it by matching, at any temperature
+        if (chain.n == 0 || (dp.result_q != nullptr && params.probabilistic)) {
+            return false;
+        }
+        GGML_ASSERT(!chain.drafted && !chain.waiting);
+        auto * ctx_dft = params.ctx_dft;
+        if (guess.active && guess.seq == seq_id && guess.pos0 == dp.pos0 && guess.id_last == dp.id_last && chain.verified && guess.n_accepted == chain.n_accepted &&
+                guess.row == chain.row) {
+            guess.active = false; // Z6 (L64): the graph is already there
+            guess.n_right++;
+        } else {
+            z6_unguess();
+            if (chain.row < 0) {
+                chain.row = n_batch_tgt + seq_id;
+                llama_set_embeddings_nextn_rows(params.ctx_tgt, chain.row, 1, pending_h[seq_id].data());
+            }
+            z6_chain_launch(seq_id, dp.id_last, dp.pos0, chain.n_accepted, chain.row);
+        }
+        chain.verified = false;
+
+        const int32_t n_used = dp.n_max > 0 ? std::min(dp.n_max, chain.n) : chain.n;
+        chain.drafted     = true;
+        chain.waiting     = true;
+        chain.seq         = seq_id;
+        chain.pos         = dp.pos0;
+        chain.row_drafted = chain.row;
+        chain.row         = -1;
+        chain.on_host     = false;
+        chain.tokens.assign(n_used, 0);
+        if (!llama_z6_draft_use(ctx_dft, n_used)) {
+            z6_resolve();
+        }
+        *dp.result = chain.tokens;
+        return true;
+    }
+
+    // Z6 (L51): the tokens of the last graph, once the target has started
+    const llama_tokens * z6_resolve() override {
+        if (!chain.waiting) {
+            return nullptr;
+        }
+        chain.waiting = false;
+        llama_z6_draft_use(params.ctx_dft, 0);
+        if (!llama_z6_draft_get(params.ctx_dft, chain.tokens.data(), (int32_t) chain.tokens.size())) {
+            throw std::runtime_error("LLAMA_Z6_CATENA: the tokens of the draft did not come");
+        }
+        return &chain.tokens;
+    }
+
+    // Z6 (L50): before a batch of the target that is not the one of the last graph, and before the memory or the state of the draft are read
+    void z6_flush() override {
+        if (chain.n == 0 || chain.drafted) {
+            return;
+        }
+        z6_unguess(); // Z6 (L64)
+        if (chain.verified) {
+            batch.clear();
+            z6_chain_add_accepted(chain.n_accepted);
+            chain.verified = false;
+            const int32_t rc = batch.size() > 0 ? llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) : 0;
+            if (rc != 0) {
+                throw std::runtime_error("LLAMA_Z6_CATENA: the draft failed to process the accepted tokens, rc = " + std::to_string(rc));
+            }
+        }
+        if (!chain.on_host && chain.row >= 0) {
+            llama_get_embeddings_nextn_rows(params.ctx_tgt, chain.row, 1, pending_h[chain.seq].data());
+        }
+        chain.on_host = true;
+        chain.row     = -1;
+    }
+
+    // Z6 (L50): the target did not compute the batch of the last graph, the next one goes to process() as without the chain
+    void z6_drop() override {
+        if (!chain.drafted) {
+            return;
+        }
+        z6_resolve();
+        llama_memory_seq_rm(llama_get_memory(params.ctx_dft), chain.seq, chain.pos, -1);
+        chain.drafted = false;
+        chain.row     = chain.row_drafted;
+        z6_flush();
+    }
+
+    bool z6_chained() const override {
+        return chain.drafted;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        for (llama_seq_id seq_id = 0; chain.n > 0 && seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (dparams[seq_id].drafting && z6_chain_draft(dparams[seq_id], seq_id)) {
+                return;
+            }
+        }
+        z6_flush();
 
         batch.clear();
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+
+        // LLAMA_Z6_BOZZA_SOGLIE=keep,go_on: thresholds on the probability that all the tokens drafted so far are right.
+        // below the first one the last token is not worth verifying, below the second one the next token is not worth drafting
+        static const std::pair<float, float> z6_bounds = [] {
+            std::pair<float, float> res = { 0.0f, 0.0f };
+            const char * env = getenv("LLAMA_Z6_BOZZA_SOGLIE");
+            if (env && sscanf(env, "%f,%f", &res.first, &res.second) == 2) {
+                LOG_INF("Z6: LLAMA_Z6_BOZZA_SOGLIE: a drafted token is kept from %.2f, the draft goes on from %.2f\n", res.first, res.second);
+            } else {
+                res = { 0.0f, 0.0f };
+            }
+            return res;
+        }();
+        std::vector<float> z6_p(n_seq, 1.0f);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2379,8 +2615,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 auto * smpl = smpls[seq_id].get();
 
+                llama_z6_stage("b decode finita");
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                llama_z6_stage("b scelta");
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
@@ -2394,7 +2632,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                z6_p[seq_id] *= cur_p->data[0].p;
+                if (cur_p->data[0].p < params.p_min || z6_p[seq_id] < z6_bounds.first) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2412,7 +2651,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (params.n_max <= (int) result.size() || z6_p[seq_id] < z6_bounds.second) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2476,11 +2715,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        if (chain.verified) { // Z6 (L50): the next graph reads the row on the device
+            chain.n_accepted = std::min<int32_t>(n_accepted, (int32_t) chain.tokens.size());
+            chain.row        = verify_row0[seq_id] + i_h;
+            return;
+        }
         if (dev_rows) {
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
             }
+            chain.row     = verify_row0[seq_id] + i_h; // Z6 (L50)
+            chain.on_host = true;
             return;
         }
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
@@ -2508,6 +2754,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+        // Z6 (L50): with this state comes another memory
+        guess.active   = false; // Z6 (L64)
+        chain.verified = false;
+        chain.row      = -1;
+        chain.on_host  = true;
     }
 };
 
@@ -3255,6 +3506,11 @@ common_params common_base_params_to_speculative(const common_params & params) {
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
     result.moe_cache_fit  = false;
+    // Z6 (L16): LLAMA_Z6_MTP_CACHE_MIB=N gives the draft context its own cache of N MiB, on the device of its MoE layers
+    if (const char * mib = getenv("LLAMA_Z6_MTP_CACHE_MIB"); mib != nullptr && atoi(mib) > 0) {
+        result.moe_cache_size = (size_t) atoi(mib)*1024*1024;
+        LOG_INF("Z6: LLAMA_Z6_MTP_CACHE_MIB=%d, the draft context has its own MoE cache\n", atoi(mib));
+    }
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
@@ -3325,6 +3581,14 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->model.reset(model_dft);
+
+        // Z6 (LLAMA_Z6_MTP_TESTA_CONDIVISA=1): la bozza caricata senza testa prende token_embd e output del bersaglio
+        // prima che il contesto costruisca i grafi; spenta non fa nulla. Il bersaglio vive più della bozza: il server
+        // libera spec_init prima di llama_init (server-context.cpp, destroy). Su errore niente contesto: il server si ferma.
+        if (llama_model_z6_condividi_testa(model_dft, model_tgt) < 0) {
+            LOG_ERR("%s: failed to share the head of the target with the draft model, '%s'\n", __func__, model_path.c_str());
+            return;
+        }
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
         if (ctx_dft == nullptr) {
@@ -3707,6 +3971,46 @@ void common_speculative_draft(common_speculative * spec) {
             dp.drafting = false;
         }
     }
+}
+
+const llama_tokens * common_speculative_z6_resolve(common_speculative * spec) {
+    for (auto & impl : spec->impls) {
+        if (const auto * res = impl->z6_resolve()) {
+            return res;
+        }
+    }
+    return nullptr;
+}
+
+void common_speculative_z6_flush(common_speculative * spec) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->z6_flush();
+    }
+}
+
+void common_speculative_z6_drop(common_speculative * spec) {
+    for (auto & impl : spec->impls) {
+        impl->z6_drop();
+    }
+}
+
+void common_speculative_z6_guess(common_speculative * spec, llama_seq_id seq_id, int32_t n_accepted, llama_token id_last) {
+    for (auto & impl : spec->impls) {
+        if (spec->impl_last[seq_id] == impl.get()) {
+            impl->z6_guess(seq_id, n_accepted, id_last);
+        }
+    }
+}
+
+bool common_speculative_z6_guessed(const common_speculative * spec) {
+    return spec != nullptr && std::any_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) { return impl->z6_guessed(); });
+}
+
+bool common_speculative_z6_chained(const common_speculative * spec) {
+    return spec != nullptr && std::any_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) { return impl->z6_chained(); });
 }
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
