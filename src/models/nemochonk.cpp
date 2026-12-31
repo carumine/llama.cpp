@@ -1054,8 +1054,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
         ggml_tensor * args[4] = { q, keys, weights, last };
         ggml_tensor * cells = ggml_custom_4d(ctx0, GGML_TYPE_F16, n_kv, tokens, 1, 1, args, 4, nullptr, 1, const_cast<char *>("ggml_internal_indexer_pick"));
         cells->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) n_top;
-        // the attention gathers the cells of a list if they are few (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse), else it wants their mask
-        cells->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_kv > 4096 && n_kv >= 2*tokens*n_top;
+        // the attention gathers the cells of a list only with one query for each tile, up to 4 tokens (ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1),
+        // and if they are few (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse), else it wants their mask
+        cells->op_params[GGML_INTERNAL_OP_PARAMS + 1] = tokens <= 4 && n_kv > 4096 && n_kv >= 2*tokens*n_top;
         cb(cells, "indexer_cells", il);
         return cells;
     }
