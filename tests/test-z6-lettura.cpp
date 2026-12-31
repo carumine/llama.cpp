@@ -51,7 +51,7 @@ struct case_def {
 
 static bool run_case(
         ggml_backend_t backend, ggml_backend_dev_t dev, int n_kv, int n_tok, bool list, bool zero, bool few_visible,
-        bool benchmark = false, int runs = 20, bool sched_bench = false, bool old_path = false) {
+        bool benchmark = false, int runs = 20, bool sched_bench = false, bool old_path = false, int mode = 1) {
     ggml_init_params params = { ggml_tensor_overhead()*32 + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(params);
     if (!ctx) {
@@ -281,7 +281,9 @@ static bool run_case(
                 std::printf("  difference at token %d, cell %d: expected %d, got %d, score=%.9g, threshold=%.9g, delta=%.9g\n",
                     t, cell, expected[i], actual[i], score, threshold[t], delta);
             }
-            const double tolerance = 2e-6*std::max(1.0, std::max(std::fabs(score), std::fabs(threshold[t])));
+            const double tolerance = mode == 2
+                ? 1e-3*std::max(1.0, std::fabs(threshold[t]))
+                : 2e-6*std::max(1.0, std::max(std::fabs(score), std::fabs(threshold[t])));
             if (!zero && std::fabs(delta) <= tolerance) {
                 ++numerical;
             } else {
@@ -302,8 +304,8 @@ static bool run_case(
     if (hard != 0) {
         ok = false;
     }
-    std::printf("  %s n_kv=%d n_tok=%d %s %s: %s, %d different cells (%d numerical, %d hard), max |delta|=%.9g, median rel_delta=%.9g, max rel_delta=%.9g\n",
-        old_path ? "old" : "new", n_kv, n_tok, list ? "list" : "mask", zero ? "ties" : few_visible ? "few-visible" : "random",
+    std::printf("  %s mode=%d n_kv=%d n_tok=%d %s %s: %s, %d different cells (%d numerical, %d hard), max |delta|=%.9g, median rel_delta=%.9g, max rel_delta=%.9g\n",
+        old_path ? "old" : "new", mode, n_kv, n_tok, list ? "list" : "mask", zero ? "ties" : few_visible ? "few-visible" : "random",
         ok ? "OK" : "FAIL", different, numerical, hard, max_abs_delta, median_rel_delta, max_rel_delta);
 
     cleanup();
@@ -311,7 +313,11 @@ static bool run_case(
 }
 
 int main(int argc, char ** argv) {
-    setenv("LLAMA_Z6_INDICE_LETTURA", "1", 1);
+    const char * mode_env = getenv("LLAMA_Z6_INDICE_LETTURA");
+    const int mode = mode_env && mode_env[0] == '2' && mode_env[1] == '\0' ? 2 : 1;
+    if (!mode_env) {
+        setenv("LLAMA_Z6_INDICE_LETTURA", "1", 1);
+    }
     ggml_backend_load_all();
 
     const bool quick = argc > 1 && std::strcmp(argv[1], "--quick") == 0;
@@ -349,7 +355,7 @@ int main(int argc, char ** argv) {
         std::printf("%s\n", ggml_backend_dev_name(dev));
         if (bench) {
             ++runs;
-            if (!run_case(backend, dev, bench_kv, bench_tok, false, false, false, true, bench_runs, sched_bench, old_path)) {
+            if (!run_case(backend, dev, bench_kv, bench_tok, false, false, false, true, bench_runs, sched_bench, old_path, mode)) {
                 ++failures;
             }
         } else {
@@ -372,6 +378,7 @@ int main(int argc, char ** argv) {
             const std::vector<case_def> large_cases = {
                 { 100352, 17, false, false, false },
                 { 196608, 17, false, false, false },
+                { 100352, 101, false, false, false },
             };
             const std::vector<case_def> token_cases = {
                 { 4096, 1024, false, false, false },
@@ -379,7 +386,7 @@ int main(int argc, char ** argv) {
             const std::vector<case_def> & cases = quick ? quick_cases : large ? large_cases : tokens ? token_cases : full_cases;
             for (const case_def & c : cases) {
                 ++runs;
-                if (!run_case(backend, dev, c.n_kv, c.n_tok, c.list && !old_path, c.zero, c.few_visible, false, 20, false, old_path)) {
+                if (!run_case(backend, dev, c.n_kv, c.n_tok, c.list && !old_path, c.zero, c.few_visible, false, 20, false, old_path, mode)) {
                     ++failures;
                 }
             }

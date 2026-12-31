@@ -17,10 +17,10 @@ constexpr int PICK_HEADS      = 4;
 constexpr int PICK_MAX_TOKENS = 4;
 constexpr int PICK_BINS       = 4096; // first 12 bits of the ordered score: sign, exponent, 3 bits of the mantissa
 constexpr int PICK_MAX_CELLS  = 393216; // pick_rows has a bit for each cell in shared memory: 84 KiB of the 99 that a block can have, it takes only those of the cells in use
-constexpr int PICK_MMA_TOKENS = 16;
-constexpr int PICK_MMA_KEYS   = 64;
-constexpr int PICK_MMA_GROUP  = 128;
-constexpr int PICK_MAX_TOKENS_MMA = 1024;
+constexpr int PICK_TC_TOKENS = 64;
+constexpr int PICK_TC_KEYS   = 64;
+constexpr int PICK_TC_GROUP  = 128;
+constexpr int PICK_MAX_TOKENS_TC = 1024;
 
 static __device__ __forceinline__ uint32_t pick_ordered(const float value) {
     const uint32_t bits = __float_as_uint(value);
@@ -388,118 +388,232 @@ static __global__ void pick_rows(
     }
 }
 
-// Z6 (L95): tensor-core scores for a group of tokens. Each block handles 16 tokens and 64 cells.
-// The queries are split into two F16 parts, so the F32 queries keep their precision in the F32 accumulators.
-struct pick_mma_shared {
-    half  k[PICK_MMA_KEYS][PICK_DIM + 8];
-    half  q_hi[PICK_MMA_TOKENS*PICK_HEADS][PICK_DIM + 8];
-    half  q_lo[PICK_MMA_TOKENS*PICK_HEADS][PICK_DIM + 8];
-    float qk[16][16][8];
-    float w[PICK_MMA_TOKENS*PICK_HEADS];
+// Z6 (L95): split the F32 queries once, in part/head/token/dim order.
+static __global__ void pick_split(
+        const float * GGML_CUDA_RESTRICT q, half * GGML_CUDA_RESTRICT q_hi, half * GGML_CUDA_RESTRICT q_lo, const int n_tok) {
+    constexpr int VEC = PICK_DIM/4;
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n_tok*PICK_HEADS*VEC) {
+        return;
+    }
+    const int row = i/VEC;
+    const int c = i%VEC;
+    const int token = row/PICK_HEADS;
+    const int head = row%PICK_HEADS;
+    const float4 v = ((const float4 *) q)[i];
+    const float x[4] = { v.x, v.y, v.z, v.w };
+    half hi[4];
+    half lo[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        hi[e] = __float2half_rn(x[e]);
+        lo[e] = __float2half_rn(x[e] - __half2float(hi[e]));
+    }
+    const int out = (head*n_tok + token)*PICK_DIM + 4*c;
+    const uint32_t hi01 = __half_as_ushort(hi[0]) | ((uint32_t) __half_as_ushort(hi[1]) << 16);
+    const uint32_t hi23 = __half_as_ushort(hi[2]) | ((uint32_t) __half_as_ushort(hi[3]) << 16);
+    const uint32_t lo01 = __half_as_ushort(lo[0]) | ((uint32_t) __half_as_ushort(lo[1]) << 16);
+    const uint32_t lo23 = __half_as_ushort(lo[2]) | ((uint32_t) __half_as_ushort(lo[3]) << 16);
+    *(uint2 *) &q_hi[out] = make_uint2(hi01, hi23);
+    *(uint2 *) &q_lo[out] = make_uint2(lo01, lo23);
+}
+
+// Z6 (L95): 64 tokens x 64 cells, four warps, one head at a time.
+// All dot products and the weighted sum stay in registers.
+struct pick_tc_shared {
+    half  k[PICK_TC_KEYS][PICK_DIM + 8];
+    half  q[PICK_TC_TOKENS][PICK_DIM + 8];
+    float w[PICK_TC_TOKENS][PICK_HEADS];
 };
 
-static __global__ void pick_score_mma(
-        const float * GGML_CUDA_RESTRICT q, const half * GGML_CUDA_RESTRICT k, const float * GGML_CUDA_RESTRICT w, const int32_t * GGML_CUDA_RESTRICT last,
-        float * GGML_CUDA_RESTRICT score, uint32_t * GGML_CUDA_RESTRICT hist, const int n_kv, const int n_tok) {
-    pick_mma_shared * sh = (pick_mma_shared *) pick_shared;
-
+template <bool LO>
+static __global__ void __launch_bounds__(128, 2) pick_score_tc(
+        const half * GGML_CUDA_RESTRICT q, const half * GGML_CUDA_RESTRICT k, const float * GGML_CUDA_RESTRICT w, const int32_t * GGML_CUDA_RESTRICT last,
+        float * GGML_CUDA_RESTRICT score, uint32_t * GGML_CUDA_RESTRICT hist, const int n_kv, const int n_tok, const int start, const int group) {
+    pick_tc_shared * sh = (pick_tc_shared *) pick_shared;
+    int * max_last_ptr = (int *) &sh->k[0][PICK_DIM];
     const int tid = threadIdx.y*32 + threadIdx.x;
     const int warp = threadIdx.y;
-    const int token0 = blockIdx.x*PICK_MMA_TOKENS; // the blocks that run together read the same keys, once from memory
-    const int cell0 = blockIdx.y*PICK_MMA_KEYS;
+    const int token0 = blockIdx.x*PICK_TC_TOKENS;
+    const int cell0 = blockIdx.y*PICK_TC_KEYS;
 
-    constexpr int THREADS = 512;
-    constexpr int VEC = PICK_DIM/4;
-    constexpr int ROWS = PICK_MMA_TOKENS*PICK_HEADS;
-    for (int i = tid; i < ROWS*VEC; i += THREADS) {
-        const int row = i/VEC;
-        const int c = i%VEC;
-        const int token = token0 + row/PICK_HEADS;
-        if (token < n_tok) {
-            const int head = row%PICK_HEADS;
-            const float4 v = ((const float4 *) q)[(token*PICK_HEADS + head)*VEC + c];
-            const float x[4] = { v.x, v.y, v.z, v.w };
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const half hi = __float2half_rn(x[e]);
-                const half lo = __float2half_rn(x[e] - __half2float(hi));
-                sh->q_hi[row][4*c + e] = hi;
-                sh->q_lo[row][4*c + e] = lo;
+    if (tid == 0) {
+        int max_last = -1;
+        for (int i = 0; i < PICK_TC_TOKENS; ++i) {
+            const int token = token0 + i;
+            if (token < group) {
+                max_last = max(max_last, last[start + token]);
             }
-        } else {
-            *(uint2 *) &sh->q_hi[row][4*c] = make_uint2(0, 0);
-            *(uint2 *) &sh->q_lo[row][4*c] = make_uint2(0, 0);
         }
-    }
-    for (int i = tid; i < ROWS; i += THREADS) {
-        const int token = token0 + i/PICK_HEADS;
-        sh->w[i] = token < n_tok ? w[token*PICK_HEADS + i%PICK_HEADS] : 0.0f;
-    }
-    for (int i = tid; i < PICK_MMA_KEYS*VEC; i += THREADS) {
-        const int row = i/VEC;
-        const int c = i%VEC;
-        const int cell = cell0 + row;
-        if (cell < n_kv) {
-            *(uint2 *) &sh->k[row][4*c] = ((const uint2 *) k)[cell*VEC + c];
-        } else {
-            *(uint2 *) &sh->k[row][4*c] = make_uint2(0, 0);
-        }
+        *max_last_ptr = max_last;
     }
     __syncthreads();
-
-    const int mt = warp%4;
-    const int nt = warp/4;
-
-    // Four M tiles and four N tiles per warp; each warp walks two N tiles.
-    for (int iter = 0; iter < 2; ++iter) {
-        const int n = nt + 4*iter;
-        ggml_cuda_mma::tile<16, 8, float> d_hi;
-        ggml_cuda_mma::tile<16, 8, float> d_lo;
-#pragma unroll
-        for (int et = 0; et < PICK_DIM/16; ++et) {
-            ggml_cuda_mma::tile<16, 8, half2> a_hi;
-            ggml_cuda_mma::tile<16, 8, half2> a_lo;
-            ggml_cuda_mma::tile<8, 8, half2> b;
-            ggml_cuda_mma::load_ldmatrix(a_hi, (const half2 *) &sh->q_hi[mt*16][et*16], (PICK_DIM + 8)/2);
-            ggml_cuda_mma::load_ldmatrix(a_lo, (const half2 *) &sh->q_lo[mt*16][et*16], (PICK_DIM + 8)/2);
-            ggml_cuda_mma::load_ldmatrix(b, (const half2 *) &sh->k[n*8][et*16], (PICK_DIM + 8)/2);
-            ggml_cuda_mma::mma(d_hi, a_hi, b);
-            ggml_cuda_mma::mma(d_lo, a_lo, b);
+    if (cell0 > *max_last_ptr) {
+        for (int i = tid; i < PICK_TC_TOKENS*PICK_TC_KEYS; i += 128) {
+            const int token = token0 + i/PICK_TC_KEYS;
+            const int cell = cell0 + i%PICK_TC_KEYS;
+            if (token < group && cell < n_kv) {
+                score[token*n_kv + cell] = -INFINITY;
+            }
         }
+        return;
+    }
+
+    const unsigned int kdst = ggml_cuda_cvta_generic_to_shared(sh->k);
 #pragma unroll
-        for (int l = 0; l < d_hi.ne; ++l) {
-            sh->qk[warp][d_hi.get_i(l)][d_hi.get_j(l)] = d_hi.x[l] + d_lo.x[l];
+    for (int it = 0; it < 8; ++it) {
+        const int i = tid + it*128;
+        const int row = i/16;
+        const int c = (i%16)*8;
+        const int cell = cell0 + row;
+        if (cell < n_kv) {
+            cp_async_cg_16<0>(kdst + (row*(PICK_DIM + 8) + c)*sizeof(half), k + size_t(cell)*PICK_DIM + c);
+        } else {
+            *(uint4 *) &sh->k[row][c] = make_uint4(0, 0, 0, 0);
         }
+    }
+    for (int i = tid; i < PICK_TC_TOKENS*PICK_HEADS; i += 128) {
+        const int token = i/PICK_HEADS;
+        const int head = i%PICK_HEADS;
+        sh->w[token][head] = token0 + token < group ? w[(start + token0 + token)*PICK_HEADS + head] : 0.0f;
+    }
+    cp_async_commit_group();
+    cp_async_wait_group<0>();
+    __syncthreads();
+
+    const int m0 = warp*16;
+    ggml_cuda_mma::tile<16, 8, float> tot[8] = {};
+    for (int h = 0; h < PICK_HEADS; ++h) {
+        ggml_cuda_mma::tile<16, 8, float> dot[8] = {};
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int i = tid + it*128;
+            const int row = i/16;
+            const int c = (i%16)*8;
+            const int token = token0 + row;
+            if (token < group) {
+                const half * src = q + ((size_t(h)*n_tok + start + token)*PICK_DIM + c);
+                cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(&sh->q[row][c]), src);
+            } else {
+                *(uint4 *) &sh->q[row][c] = make_uint4(0, 0, 0, 0);
+            }
+        }
+        cp_async_commit_group();
+        cp_async_wait_group<0>();
         __syncthreads();
-        for (int i = tid; i < 16*4*8; i += THREADS) {
-            const int iw = i/(4*8);
-            const int r = i%(4*8);
-            const int token_in_mt = r/8;
-            const int key = r%8;
-            const int tl = (iw%4)*4 + token_in_mt;
-            const int token = token0 + tl;
-            const int cell = cell0 + (iw/4 + 4*iter)*8 + key;
-            if (token < n_tok && cell < n_kv) {
-                float s = 0.0f;
 #pragma unroll
-                for (int h = 0; h < PICK_HEADS; ++h) {
-                    const float v = sh->qk[iw][4*token_in_mt + h][key];
-                    s = __fmaf_rn(fmaxf(v, 0.0f), sh->w[tl*PICK_HEADS + h], s);
+        for (int k0 = 0; k0 < PICK_DIM; k0 += 16) {
+            ggml_cuda_mma::tile<16, 8, half2> a;
+            ggml_cuda_mma::load_ldmatrix(a, (const half2 *) &sh->q[m0][k0], (PICK_DIM + 8)/2);
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                ggml_cuda_mma::tile<8, 8, half2> b;
+                ggml_cuda_mma::load_ldmatrix(b, (const half2 *) &sh->k[n*8][k0], (PICK_DIM + 8)/2);
+                ggml_cuda_mma::mma(dot[n], a, b);
+            }
+        }
+        if (LO) {
+            __syncthreads();
+#pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                const int i = tid + it*128;
+                const int row = i/16;
+                const int c = (i%16)*8;
+                const int token = token0 + row;
+                if (token < group) {
+                    const half * src = q + ((size_t((PICK_HEADS + h)*n_tok + start + token))*PICK_DIM + c);
+                    cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(&sh->q[row][c]), src);
+                } else {
+                    *(uint4 *) &sh->q[row][c] = make_uint4(0, 0, 0, 0);
                 }
-                const bool visible = cell <= last[token];
-                score[token*n_kv + cell] = visible ? s : -INFINITY;
-                if (visible) {
-                    atomicAdd(&hist[token*PICK_BINS + (pick_ordered(s) >> 20)], 1u);
+            }
+            cp_async_commit_group();
+            cp_async_wait_group<0>();
+            __syncthreads();
+#pragma unroll
+            for (int k0 = 0; k0 < PICK_DIM; k0 += 16) {
+                ggml_cuda_mma::tile<16, 8, half2> a;
+                ggml_cuda_mma::load_ldmatrix(a, (const half2 *) &sh->q[m0][k0], (PICK_DIM + 8)/2);
+#pragma unroll
+                for (int n = 0; n < 8; ++n) {
+                    ggml_cuda_mma::tile<8, 8, half2> b;
+                    ggml_cuda_mma::load_ldmatrix(b, (const half2 *) &sh->k[n*8][k0], (PICK_DIM + 8)/2);
+                    ggml_cuda_mma::mma(dot[n], a, b);
                 }
             }
         }
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+#pragma unroll
+            for (int l = 0; l < dot[n].ne; ++l) {
+                const int token = m0 + dot[n].get_i(l);
+                tot[n].x[l] = __fmaf_rn(fmaxf(dot[n].x[l], 0.0f), sh->w[token][h], tot[n].x[l]);
+            }
+        }
         __syncthreads();
+    }
+
+    // Each thread has 16 scores for each of its two tokens. Combine equal bins locally.
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int token = token0 + m0 + half*8 + threadIdx.x/4;
+        uint32_t bins[16] = {};
+        bool valid[16] = {};
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int l = half*2 + e;
+                const int i = n*2 + e;
+                const int cell = cell0 + n*8 + 2*(threadIdx.x%4) + e;
+                const bool in_range = token < group && cell < n_kv;
+                const bool visible = in_range && cell <= last[start + token];
+                valid[i] = visible;
+                if (in_range) {
+                    const float s = tot[n].x[l];
+                    score[token*n_kv + cell] = visible ? s : -INFINITY;
+                }
+                if (visible) {
+                    bins[i] = pick_ordered(tot[n].x[l]) >> 20;
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (valid[i]) {
+                bool first = true;
+                int count = 0;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    if (valid[j] && bins[j] == bins[i]) {
+                        if (j < i) {
+                            first = false;
+                        } else {
+                            ++count;
+                        }
+                    }
+                }
+                if (first) {
+                    atomicAdd(&hist[token*PICK_BINS + bins[i]], count);
+                }
+            }
+        }
     }
 }
 
-static bool ggml_cuda_internal_indexer_pick_mma_enabled() {
+static int ggml_cuda_internal_indexer_pick_tc_mode() {
     const char * value = getenv("LLAMA_Z6_INDICE_LETTURA");
-    return value && value[0] == '1' && value[1] == '\0';
+    if (value && value[0] == '1' && value[1] == '\0') {
+        return 1;
+    }
+    if (value && value[0] == '2' && value[1] == '\0') {
+        return 2;
+    }
+    return 0;
+}
+
+static bool ggml_cuda_internal_indexer_pick_tc_enabled() {
+    return ggml_cuda_internal_indexer_pick_tc_mode() != 0;
 }
 
 static bool ggml_cuda_internal_indexer_pick_supported(const ggml_tensor * op) {
@@ -514,8 +628,8 @@ static bool ggml_cuda_internal_indexer_pick_supported(const ggml_tensor * op) {
     const int64_t n_tok = op->ne[1];
     const int64_t n_top = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS);
     const bool    list  = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1) != 0;
-    const bool    mma   = n_tok > PICK_MAX_TOKENS && n_tok <= PICK_MAX_TOKENS_MMA && ggml_cuda_internal_indexer_pick_mma_enabled();
-    const bool    tokens = n_tok <= PICK_MAX_TOKENS || mma;
+    const bool    tc    = n_tok > PICK_MAX_TOKENS && n_tok <= PICK_MAX_TOKENS_TC && ggml_cuda_internal_indexer_pick_tc_enabled();
+    const bool    tokens = n_tok <= PICK_MAX_TOKENS || tc;
     return op->type == GGML_TYPE_F16 && ggml_is_contiguous(op) && ggml_nelements(op) == n_kv*n_tok && n_tok >= 1 && tokens &&
         n_kv % 32 == 0 && n_kv <= PICK_MAX_CELLS && n_top > 0 && n_top <= n_kv && (!list || size_t(n_tok*(n_top + 1))*sizeof(int32_t) <= ggml_nbytes(op)) &&
         q->type == GGML_TYPE_F32 && ggml_is_contiguous(q) && q->ne[0] == PICK_DIM && q->ne[1] == PICK_HEADS && ggml_nelements(q) == PICK_DIM*PICK_HEADS*n_tok &&
@@ -537,33 +651,47 @@ static void launch_pick_score(ggml_backend_cuda_context & ctx, const ggml_tensor
         (const int32_t *) dst->src[3]->data, score, hist, n_kv, step);
 }
 
-static void launch_pick_score_mma(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * dst, float * score, uint32_t * hist, const int start, const int group) {
-    constexpr auto kernel = pick_score_mma;
-    CUDA_SET_SHARED_MEMORY_LIMIT(kernel, sizeof(pick_mma_shared));
+template <bool LO>
+static void launch_pick_score_tc(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const half * q, float * score, uint32_t * hist, const int start, const int group) {
+    constexpr auto kernel = pick_score_tc<LO>;
+    CUDA_SET_SHARED_MEMORY_LIMIT(kernel, sizeof(pick_tc_shared));
     const int n_kv = dst->ne[0];
-    const float * q = (const float *) dst->src[0]->data + size_t(start)*PICK_HEADS*PICK_DIM;
-    const float * w = (const float *) dst->src[2]->data + size_t(start)*PICK_HEADS;
-    const int32_t * last = (const int32_t *) dst->src[3]->data + start;
-    const dim3 grid((group + PICK_MMA_TOKENS - 1)/PICK_MMA_TOKENS, (n_kv + PICK_MMA_KEYS - 1)/PICK_MMA_KEYS);
-    const ggml_cuda_kernel_launch_params launch(grid, dim3(32, 16, 1), sizeof(pick_mma_shared), ctx.stream());
-    ggml_cuda_kernel_launch(kernel, launch, q, (const half *) dst->src[1]->data, w, last, score, hist, n_kv, group);
+    const int n_tok = dst->ne[1];
+    const dim3 grid((group + PICK_TC_TOKENS - 1)/PICK_TC_TOKENS, (n_kv + PICK_TC_KEYS - 1)/PICK_TC_KEYS);
+    const ggml_cuda_kernel_launch_params launch(grid, dim3(32, 4, 1), sizeof(pick_tc_shared), ctx.stream());
+    ggml_cuda_kernel_launch(kernel, launch, q, (const half *) dst->src[1]->data, (const float *) dst->src[2]->data,
+        (const int32_t *) dst->src[3]->data, score, hist, n_kv, n_tok, start, group);
 }
 
-static void ggml_cuda_internal_indexer_pick_mma(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void ggml_cuda_internal_indexer_pick_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int n_kv = dst->ne[0];
     const int n_tok = dst->ne[1];
     const int n_top = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS);
     const bool list = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1) != 0;
-    const int group_max = min(n_tok, PICK_MMA_GROUP);
+    const int group_max = min(n_tok, PICK_TC_GROUP);
+    const int mode = ggml_cuda_internal_indexer_pick_tc_mode();
 
     ggml_cuda_pool_alloc<float>    score(ctx.pool(), size_t(group_max)*n_kv);
     ggml_cuda_pool_alloc<uint32_t> hist (ctx.pool(), size_t(group_max)*PICK_BINS);
+    ggml_cuda_pool_alloc<half>     q_split(ctx.pool(), 2*size_t(n_tok)*PICK_HEADS*PICK_DIM);
+    half * q_lo = q_split.ptr + size_t(n_tok)*PICK_HEADS*PICK_DIM;
+
+    constexpr int SPLIT_THREADS = 256;
+    const int split_total = n_tok*PICK_HEADS*(PICK_DIM/4);
+    const ggml_cuda_kernel_launch_params split_launch(
+        dim3((split_total + SPLIT_THREADS - 1)/SPLIT_THREADS), dim3(SPLIT_THREADS), 0, ctx.stream());
+    ggml_cuda_kernel_launch(pick_split, split_launch, (const float *) dst->src[0]->data, q_split.ptr, q_lo, n_tok);
+    CUDA_CHECK(cudaGetLastError());
 
     for (int start = 0; start < n_tok; start += group_max) {
         const int group = min(group_max, n_tok - start);
         CUDA_CHECK(cudaMemsetAsync(hist.ptr, 0, size_t(group)*PICK_BINS*sizeof(uint32_t), ctx.stream()));
-        launch_pick_score_mma(ctx, dst, score.ptr, hist.ptr, start, group);
+        if (mode == 1) {
+            launch_pick_score_tc<true>(ctx, dst, q_split.ptr, score.ptr, hist.ptr, start, group);
+        } else {
+            launch_pick_score_tc<false>(ctx, dst, q_split.ptr, score.ptr, hist.ptr, start, group);
+        }
 
         constexpr auto kernel = pick_rows<1024>;
         CUDA_SET_SHARED_MEMORY_LIMIT(kernel, pick_row_size(PICK_MAX_CELLS));
@@ -585,8 +713,8 @@ static void ggml_cuda_internal_indexer_pick(ggml_backend_cuda_context & ctx, ggm
     GGML_ASSERT(((uintptr_t) dst->data | (uintptr_t) dst->src[0]->data | (uintptr_t) dst->src[1]->data) % 16 == 0);
 
     if (n_tok > PICK_MAX_TOKENS) {
-        GGML_ASSERT(ggml_cuda_internal_indexer_pick_mma_enabled());
-        ggml_cuda_internal_indexer_pick_mma(ctx, dst);
+        GGML_ASSERT(ggml_cuda_internal_indexer_pick_tc_enabled());
+        ggml_cuda_internal_indexer_pick_tc(ctx, dst);
         return;
     }
 

@@ -960,9 +960,9 @@ static bool z6_indexer_pick() {
 static bool z6_indexer_lettura() {
     static const bool on = [] {
         const char * v = getenv("LLAMA_Z6_INDICE_LETTURA");
-        const bool res = v != nullptr && strcmp(v, "1") == 0;
+        const bool res = v != nullptr && (strcmp(v, "1") == 0 || strcmp(v, "2") == 0);
         if (res) {
-            LLAMA_LOG_INFO("Z6: LLAMA_Z6_INDICE_LETTURA=1, the indexer reads ordered cells without a dense mask\n");
+            LLAMA_LOG_INFO("Z6: LLAMA_Z6_INDICE_LETTURA=%s, the indexer reads ordered cells without a dense mask\n", v);
         }
         return res;
     }();
@@ -1003,7 +1003,7 @@ bool llama_model_nemochonk::graph::z6_indexer_reading_all(bool draft) const {
 ggml_tensor * llama_model_nemochonk::graph::build_indexer_last(llm_graph_input_mem_hybrid * inp) {
     const bool lettura = z6_lettura_all;
     const bool lista   = z6_indexer_pick();
-    const int64_t max_tokens = lettura ? 1024 : 4; // PICK_MAX_TOKENS_MMA in internal-pick.cuh
+    const int64_t max_tokens = lettura ? 1024 : 4; // PICK_MAX_TOKENS_TC in internal-pick.cuh
     const auto * hybrid = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
     const auto * idx    = hybrid->get_idx();
     if ((!lista && !lettura) || n_tokens > max_tokens || !cparams.causal_attn || !cparams.flash_attn || !z6_sparse_attn() ||
