@@ -1793,6 +1793,8 @@ struct llama_model_nemochonk : public llama_model_base {
         // row: x is this row of the ubatch, whose keys are already stored, or -1: x has all the rows
         ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t row = -1);
         ggml_tensor * build_indexer_last(llm_graph_input_mem_hybrid * inp);
+        bool z6_indexer_reading_all(bool draft) const;
+        bool z6_lettura_all = false;
         ggml_tensor * z6_last = nullptr; // Z6 (L70)
         void          store_indexer_keys(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t row = 0);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);

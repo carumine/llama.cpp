@@ -270,7 +270,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     if (senza_testa && !model.no_alloc()) {
         throw std::runtime_error("Z6: the NemoChonk MTP draft has no head of the target, see llama_model_z6_condividi_testa");
     }
-    auto * inp = build_inp_mem_hybrid();
+    z6_lettura_all = z6_indexer_reading_all(draft);
+    auto * inp = build_inp_mem_hybrid(!z6_lettura_all);
     if (draft && cparams.z6_chain > 0) {
         build_mtp_chain(inp);
         return;
@@ -932,10 +933,13 @@ public:
     }
 
     bool can_reuse(const llm_graph_params & params) override {
-        return last->ne[0] == params.ubatch.n_tokens && static_cast<const llama_memory_hybrid_context *>(params.mctx)->get_attn()->in_order();
+        const auto * hybrid = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        const auto * idx    = hybrid->get_idx();
+        return last->ne[0] == params.ubatch.n_tokens && hybrid->get_attn()->in_order() && idx && idx->in_order() && idx->get_n_kv() == n_kv;
     }
 
     ggml_tensor * last = nullptr; // I32 [n_tokens]
+    uint32_t      n_kv = 0;       // cells of the views of the graph
 };
 
 // Z6 (L69, L70): LLAMA_Z6_INDEXER_LISTA=1: from the queries of the indexer to the cells that the attention reads with one op (ggml_internal_indexer_pick)
@@ -952,16 +956,65 @@ static bool z6_indexer_pick() {
     return on;
 }
 
+// Z6 (L95): the same pick without the dense mask, up to the group limit of the CUDA op
+static bool z6_indexer_lettura() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_Z6_INDICE_LETTURA");
+        const bool res = v != nullptr && strcmp(v, "1") == 0;
+        if (res) {
+            LLAMA_LOG_INFO("Z6: LLAMA_Z6_INDICE_LETTURA=1, the indexer reads ordered cells without a dense mask\n");
+        }
+        return res;
+    }();
+    return on;
+}
+
+bool llama_model_nemochonk::graph::z6_indexer_reading_all(bool draft) const {
+    if (!z6_indexer_lettura() || n_tokens < 1 || n_tokens > 1024 || !cparams.causal_attn || !cparams.flash_attn ||
+            (cparams.fused_kv_rows && cparams.kv_unified) || !z6_sparse_attn() ||
+            hparams.indexer_head_size != 128 || hparams.indexer_n_head != 4) {
+        return false;
+    }
+    const auto * hybrid = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
+    const auto * attn   = hybrid->get_attn();
+    const auto * idx    = hybrid->get_idx();
+    if (!attn || !idx || !attn->in_order() || !idx->in_order()) {
+        return false;
+    }
+    const uint32_t n_kv = idx->get_n_kv();
+    if (n_kv <= hparams.indexer_top_k || n_kv % 32 != 0 || n_kv > 393216) {
+        return false;
+    }
+    const int first = draft ? int(hparams.n_layer()) : 0;
+    const int end   = draft ? first + 1 : int(hparams.n_layer());
+    for (int il = first; il < end; ++il) {
+        if (hparams.is_recr(il)) {
+            continue;
+        }
+        const ggml_tensor * keys = idx->get_k(ctx0, il);
+        if (!keys || keys->type != GGML_TYPE_F16 || keys->ne[3] != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // nullptr: the mask is needed
 ggml_tensor * llama_model_nemochonk::graph::build_indexer_last(llm_graph_input_mem_hybrid * inp) {
-    constexpr int64_t max_tokens = 4; // PICK_MAX_TOKENS in internal-pick.cuh
-    if (!z6_indexer_pick() || n_tokens > max_tokens || !cparams.causal_attn || !cparams.flash_attn || !z6_sparse_attn() ||
-            hparams.indexer_head_size != 128 || hparams.indexer_n_head != 4 || !inp->mctx->get_attn()->in_order()) {
+    const bool lettura = z6_lettura_all;
+    const bool lista   = z6_indexer_pick();
+    const int64_t max_tokens = lettura ? 1024 : 4; // PICK_MAX_TOKENS_MMA in internal-pick.cuh
+    const auto * hybrid = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
+    const auto * idx    = hybrid->get_idx();
+    if ((!lista && !lettura) || n_tokens > max_tokens || !cparams.causal_attn || !cparams.flash_attn || !z6_sparse_attn() ||
+            hparams.indexer_head_size != 128 || hparams.indexer_n_head != 4 || !idx ||
+            !hybrid->get_attn()->in_order() || !idx->in_order() || idx->get_n_kv() % 32 != 0 || idx->get_n_kv() > 393216) {
         return nullptr;
     }
     if (z6_last == nullptr) {
         auto in = std::make_unique<llm_graph_input_z6_last>();
         in->last = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        in->n_kv = idx->get_n_kv();
         ggml_set_input(in->last);
         z6_last = in->last;
         res->add_input(std::move(in));

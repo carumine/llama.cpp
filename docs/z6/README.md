@@ -69,6 +69,7 @@ companion variables described in the source.
 | `LLAMA_Z6_GRAFI_PICCOLI` | 0 (off) | Keep a prepared graph for each token count up to N. |
 | `LLAMA_Z6_IMMAGINI_PRONTE` | 0 (off) | Cache preprocessed images up to N MiB, keyed by file hash. |
 | `LLAMA_Z6_INDEXER_LISTA` | off | Pass the indexer cell list to attention in one operation; nonzero. |
+| `LLAMA_Z6_INDICE_LETTURA` | off | Read ordered cells without the dense indexer mask, with tensor-core scores and grouped tokens; exact `1`. |
 | `LLAMA_Z6_INSTRADA_PRIMA` | off | Look up experts before attention and the shared expert; nonzero. |
 | `LLAMA_Z6_LIVELLI_ALTERNATI` | off | Alternate MoE layers across GPUs instead of contiguous blocks; nonzero. |
 | `LLAMA_Z6_LOOKUP_GRAFO_MULTI` | off | Serve cached layers on multiple devices through the graph host path; exact `1`. |
