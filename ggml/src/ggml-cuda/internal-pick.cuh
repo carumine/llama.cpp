@@ -20,7 +20,7 @@ constexpr int PICK_MAX_CELLS  = 393216; // pick_rows has a bit for each cell in 
 constexpr int PICK_TC_TOKENS = 64;
 constexpr int PICK_TC_KEYS   = 64;
 constexpr int PICK_TC_GROUP  = 128;
-constexpr int PICK_MAX_TOKENS_TC = 1024;
+constexpr int PICK_MAX_TOKENS_TC = 2048;
 
 static __device__ __forceinline__ uint32_t pick_ordered(const float value) {
     const uint32_t bits = __float_as_uint(value);

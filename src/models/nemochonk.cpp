@@ -970,7 +970,7 @@ static bool z6_indexer_lettura() {
 }
 
 bool llama_model_nemochonk::graph::z6_indexer_reading_all(bool draft) const {
-    if (!z6_indexer_lettura() || n_tokens < 1 || n_tokens > 1024 || !cparams.causal_attn || !cparams.flash_attn ||
+    if (!z6_indexer_lettura() || n_tokens < 1 || n_tokens > 2048 || !cparams.causal_attn || !cparams.flash_attn ||
             (cparams.fused_kv_rows && cparams.kv_unified) || !z6_sparse_attn() ||
             hparams.indexer_head_size != 128 || hparams.indexer_n_head != 4) {
         return false;
@@ -1003,7 +1003,7 @@ bool llama_model_nemochonk::graph::z6_indexer_reading_all(bool draft) const {
 ggml_tensor * llama_model_nemochonk::graph::build_indexer_last(llm_graph_input_mem_hybrid * inp) {
     const bool lettura = z6_lettura_all;
     const bool lista   = z6_indexer_pick();
-    const int64_t max_tokens = lettura ? 1024 : 4; // PICK_MAX_TOKENS_TC in internal-pick.cuh
+    const int64_t max_tokens = lettura ? 2048 : 4; // PICK_MAX_TOKENS_TC in internal-pick.cuh
     const auto * hybrid = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
     const auto * idx    = hybrid->get_idx();
     if ((!lista && !lettura) || n_tokens > max_tokens || !cparams.causal_attn || !cparams.flash_attn || !z6_sparse_attn() ||
