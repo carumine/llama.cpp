@@ -87,6 +87,8 @@ public:
     void hot_count(const ggml_tensor * up, const int32_t * begin, int n_expert) const;
     void hot_reading_left(int32_t n_tokens) const;
     void hot_restore_small() const;
+    // true if a batch of n_tokens needs the list of the generation back
+    bool hot_restore_due(int64_t n_tokens) const;
 
     ~llama_z6_peer();
 

@@ -2315,6 +2315,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         z6_use_slot(ubatch.n_tokens <= z6_n_small ? ubatch.n_tokens : 0);
     }
 
+    // Z6 (L101): here and not where the graph is built, because the small graphs are reused
+    if (z6_peer && z6_peer->hot_restore_due(ubatch.n_tokens)) {
+        synchronize();
+        z6_peer->hot_restore_small();
+    }
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 

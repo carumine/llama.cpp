@@ -269,6 +269,7 @@ struct llama_z6_peer::impl {
         task * t = nullptr;
         std::vector<int32_t> original_experts;
         std::vector<double> counts;
+        std::vector<char>   skip; // the experts that the format of the helper cannot hold
         int32_t n_blocks = 0;
         int32_t n_since_swap = 0;
         bool adapted = false;
@@ -970,6 +971,7 @@ struct llama_z6_peer::impl {
             layer->t       = s.t;
             layer->original_experts = s.t->experts;
             layer->counts.assign(s.t->w[0]->ne[2], 0.0);
+            layer->skip.assign(s.t->w[0]->ne[2], 0);
             layer->ctx = init_ctx(4, 4);
             if (!layer->ctx) {
                 z6_peer_reading_warn("cannot create the graph context");
@@ -1063,7 +1065,11 @@ struct llama_z6_peer::impl {
 
         std::vector<int32_t> next = desired;
         std::vector<char> keep(n_slots, 0), used(n_expert, 0);
-        if (preserve) {
+        if (!preserve) {
+            for (size_t s = 0; s < n_slots; ++s) {
+                keep[s] = next[s] == t.experts[s] && t.slot_of[next[s]] == (int32_t) s;
+            }
+        } else {
             for (size_t s = 0; s < n_slots; ++s) {
                 const int32_t e = t.experts[s];
                 if (seen[e] && t.slot_of[e] >= 0 && !used[e]) {
@@ -1092,7 +1098,7 @@ struct llama_z6_peer::impl {
         };
         std::vector<job> jobs;
         for (size_t s = 0; s < n_slots; ++s) {
-            if (!preserve || next[s] != t.experts[s]) {
+            if (!keep[s]) {
                 jobs.push_back({ (int32_t) s, next[s] });
             }
         }
@@ -1141,6 +1147,9 @@ struct llama_z6_peer::impl {
                     ggml_backend_tensor_memset(t.copy[1], 0, offset, LLAMA_Z6_HOT_SIZE);
                 }
                 job_ok[j.slot] = ok[first + k];
+                if (!ok[first + k]) {
+                    l.skip[j.expert] = 1;
+                }
             }
             // the pass-through buffer is reused only after the uploads complete
             ggml_backend_synchronize(p.helper);
@@ -1211,6 +1220,8 @@ struct llama_z6_peer::impl {
             return;
         }
         synchronize_backends();
+        int    n_layers = 0, n_changed = 0;
+        double ms_all = 0.0, sum_before = 0.0, sum_after = 0.0;
         for (auto & [up, l] : reading_layers) {
             if (l->n_blocks < 2 || (l->adapted && l->n_since_swap < 16)) {
                 continue;
@@ -1238,32 +1249,52 @@ struct llama_z6_peer::impl {
             std::sort(rank.begin(), rank.end(), [&](int a, int b) {
                 return l->counts[a] != l->counts[b] ? l->counts[a] > l->counts[b] : a < b;
             });
-            std::vector<int32_t> desired;
-            for (size_t i = 0; i < t.experts.size(); ++i) {
-                desired.push_back(rank[i]);
+            double after = current;
+            bool   swapped = false;
+            // an expert that cannot be loaded leaves its place to the next one: a second turn, and a third one
+            for (int turn = 0; turn < 3; ++turn) {
+                std::vector<int32_t> desired;
+                double estimate = 0.0;
+                for (size_t i = 0; i < n_expert && desired.size() < t.experts.size(); ++i) {
+                    if (!l->skip[rank[i]]) {
+                        desired.push_back(rank[i]);
+                        estimate += l->counts[rank[i]];
+                    }
+                }
+                if (turn == 0 && estimate/total - current < 0.10) {
+                    break;
+                }
+                const auto n_skip = std::count(l->skip.begin(), l->skip.end(), 1);
+                double ms = 0.0;
+                int changed = 0;
+                if (!swap_layer(*l, desired, true, after, changed, ms)) {
+                    LLAMA_LOG_WARN("llama_z6_peer: LLAMA_Z6_CALDI_ADATTA: cannot swap the experts of layer %d\n", t.il);
+                    break;
+                }
+                swapped    = true;
+                n_changed += changed;
+                ms_all    += ms;
+                if (std::count(l->skip.begin(), l->skip.end(), 1) == n_skip) {
+                    break;
+                }
             }
-            double estimate = 0.0;
-            for (int32_t e : desired) {
-                estimate += l->counts[e];
-            }
-            estimate /= total;
-            const bool do_swap = l->adapted ? estimate - current >= 0.10 : estimate > current + 1e-12;
-            if (!do_swap) {
-                continue;
-            }
-            double after = 0.0, ms = 0.0;
-            int changed = 0;
-            if (!swap_layer(*l, desired, true, after, changed, ms)) {
-                LLAMA_LOG_WARN("llama_z6_peer: LLAMA_Z6_CALDI_ADATTA: cannot swap the experts of layer %d\n", t.il);
-                continue;
-            }
-            l->adapted = true;
-            l->n_since_swap = 0;
-            if (changed > 0) {
-                LLAMA_LOG_INFO("llama_z6_peer: LLAMA_Z6_CALDI_ADATTA: layer %d: %d experts changed, %.2f MiB, %.2f ms, quota %.3f -> %.3f\n",
-                    t.il, changed, (double) changed*2*LLAMA_Z6_HOT_SIZE/1048576.0, ms, current, after);
+            if (swapped) {
+                l->adapted = true;
+                l->n_since_swap = 0;
+                n_layers++;
+                sum_before += current;
+                sum_after  += after;
             }
         }
+        if (n_layers > 0) {
+            LLAMA_LOG_INFO("llama_z6_peer: LLAMA_Z6_CALDI_ADATTA: %d layers, %d experts changed, %.0f MiB, %.0f ms, share %.3f -> %.3f, %d tokens left\n",
+                n_layers, n_changed, (double) n_changed*2*LLAMA_Z6_HOT_SIZE/1048576.0, ms_all, sum_before/n_layers, sum_after/n_layers, n_tokens);
+        }
+    }
+
+    bool any_adapted() {
+        std::lock_guard<std::mutex> lock(adapt_mutex);
+        return std::any_of(reading_layers.begin(), reading_layers.end(), [](const auto & l) { return l.second->adapted; });
     }
 
     void hot_restore_small() {
@@ -1279,19 +1310,12 @@ struct llama_z6_peer::impl {
             return;
         }
         synchronize_backends();
+        int    n_layers = 0, n_changed = 0;
+        double ms_all = 0.0;
         for (auto & [up, l] : reading_layers) {
             if (!l->adapted) {
                 continue;
             }
-            auto & t = *l->t;
-            double before = 0.0, total = 0.0;
-            for (size_t e = 0; e < t.slot_of.size(); ++e) {
-                total += l->counts[e];
-                if (t.slot_of[e] >= 0) {
-                    before += l->counts[e];
-                }
-            }
-            before = total > 0.0 ? before/total : 0.0;
             double after = 0.0, ms = 0.0;
             int changed = 0;
             if (!swap_layer(*l, l->original_experts, false, after, changed, ms)) {
@@ -1301,11 +1325,12 @@ struct llama_z6_peer::impl {
             l->n_since_swap = 0;
             l->n_blocks = 0;
             l->counts.assign(l->counts.size(), 0.0);
-            if (changed > 0) {
-                LLAMA_LOG_INFO("llama_z6_peer: LLAMA_Z6_CALDI_ADATTA: layer %d: restored %d experts, %.2f MiB, %.2f ms, quota %.3f -> %.3f\n",
-                    t.il, changed, (double) changed*2*LLAMA_Z6_HOT_SIZE/1048576.0, ms, before, after);
-            }
+            n_layers++;
+            n_changed += changed;
+            ms_all    += ms;
         }
+        LLAMA_LOG_INFO("llama_z6_peer: LLAMA_Z6_CALDI_ADATTA: back to the list: %d layers, %d experts changed, %.0f MiB, %.0f ms\n",
+            n_layers, n_changed, (double) n_changed*2*LLAMA_Z6_HOT_SIZE/1048576.0, ms_all);
     }
 
     // Z6 (L74): the products of the owner with the message that is in the host memory
@@ -1780,6 +1805,10 @@ void llama_z6_peer::hot_reading_left(int32_t n_tokens) const {
     pimpl->hot_reading_left(n_tokens);
 }
 
+bool llama_z6_peer::hot_restore_due(int64_t n_tokens) const {
+    return z6_peer_adapt_on() && n_tokens <= max_tokens && pimpl->any_adapted();
+}
+
 void llama_z6_peer::hot_restore_small() const {
     pimpl->hot_restore_small();
 }
@@ -2147,10 +2176,7 @@ ggml_tensor * llama_z6_peer::build_ffn(const llm_graph_context & g, int32_t il, 
 }
 
 const int64_t * llama_z6_peer::get_rows(const llm_graph_context & g, int32_t il) const {
-    if (pimpl->small(g)) {
-        hot_restore_small();
-    }
-    if (il < 0 || il >= (int32_t) pimpl->layers.size() || pimpl->layers[il].pair < 0 || pimpl->layers[il].hot < 0) {
+    if (il < 0 || il >= (int32_t) pimpl->layers.size() || pimpl->layers[il].pair < 0 || pimpl->layers[il].hot < 0 || !pimpl->small(g)) {
         return nullptr;
     }
     return pimpl->pairs[pimpl->layers[il].pair].hot_params.data();
