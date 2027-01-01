@@ -75,6 +75,7 @@ companion variables described in the source.
 | `LLAMA_Z6_INDICE_LETTURA` | off | Read ordered cells without the dense indexer mask, with tensor-core scores and grouped tokens; exact `1` sums the high and low F16 query parts, exact `2` uses only the high part. |
 | `LLAMA_Z6_INSTRADA_PRIMA` | off | Look up experts before attention and the shared expert; nonzero. |
 | `LLAMA_Z6_LIVELLI_ALTERNATI` | off | Alternate MoE layers across GPUs instead of contiguous blocks; nonzero. |
+| `LLAMA_Z6_LETTURA_SPARSA` | off | Two-phase NUMA reading and active-neuron down for up to 3 tokens; exact `1`; sparse down needs the existing sparse layout, NUMA split needs the node map; fused sparse down is limited to batches up to 64 tokens. |
 | `LLAMA_Z6_LOOKUP_GRAFO_MULTI` | off | Serve cached layers on multiple devices through the graph host path; exact `1`. |
 | `LLAMA_Z6_MASCHERA_VELOCE` | 0 (off) | Build the causal mask from positions for one sequence; mode 2 also compares the original mask in tests. |
 | `LLAMA_Z6_MESCOLA_PRIMA` | off | Compute the part of a layer that does not need experts before waiting for them; exact `1`. |

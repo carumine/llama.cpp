@@ -119,14 +119,23 @@ struct llama_z6_moe_cpu {
     buffer<uint32_t> hm; // the values of each block that are not zero
     llama_z6_moe_cpu_queue queue;
 
+    // Z6 (L96): NUMA reading computes all the up halves before any down half
+    buffer<int8_t>   read_hq;
+    buffer<int32_t>  read_hs;
+    buffer<float>    read_hd;
+    buffer<uint32_t> read_hm;
+    std::unique_ptr<std::atomic<int>[]> read_next;
+
     struct task {
         int32_t expert;
         int32_t first;
         int32_t n;
+        int32_t node = 0;
     };
     std::vector<int32_t> begin; // first entry of each expert in list
     std::vector<int32_t> list;  // token*n_used + index of the expert in the selection
     std::vector<task>    tasks;
+    std::vector<task>    read_tasks;
 };
 
 llama_z6_moe_cpu * llama_z6_moe_cpu_get(const void * owner, float clamp, const llama_z6_peer * peer) {
@@ -160,6 +169,9 @@ constexpr int NG = 2;        // registers of rows computed at a time: each value
 constexpr int NC = 12;       // blocks of a row decoded at a time: 12 KiB of values, in L1
 constexpr int NT = 6;        // tokens of a pass of the kernel, at most: four registers for each one
 constexpr int MAX_TASK = 64; // tokens of a task
+// Z6 (L96): sparse down pays only for the shortest tasks; larger NUMA tasks stay fused
+constexpr int READ_SPARSE_MAX = 3;
+constexpr int READ_NUMA_MAX = 32;
 
 // activations quantized in blocks of 32 as Q8_0 (absolute maximum/127): values, -12*sum of the values and scale of each block
 struct acts {
@@ -843,6 +855,17 @@ static bool z6_reading_times_on() {
     return on;
 }
 
+// Z6 (L96): two-phase reading and active-neuron down for the shortest tasks
+static bool z6_reading_sparse_on() {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_Z6_LETTURA_SPARSA");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return on;
+}
+
+static void thread_stay(const llama_z6_moe_cpu & st, int ith, int node, int i, int n);
+
 void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args & a, int ith, int nth) {
     const bool timed = ith == 0 && a.n_tokens >= 1000 && z6_reading_times_on();
     int64_t    tm[6] = {};
@@ -851,6 +874,15 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
     const int nb_in = a.n_embd/QK;
     const int nb_ff = a.n_ff/QK;
     const bool reading = st.peer != nullptr && a.n_embd == LLAMA_Z6_HOT_N_EMBD && a.n_ff == LLAMA_Z6_HOT_N_FF && st.peer->hot_reading(a.up_tensor);
+    const auto reading_map_it = st.maps.find(a.up);
+    const llama_z6_moe_cpu_map * reading_map = reading_map_it != st.maps.end() ? reading_map_it->second.get() : nullptr;
+    const bool reading_nodes_split = reading_map != nullptr && st.cpus.size() > 1 && nth >= (int) st.cpus.size();
+    const int reading_nodes = reading_nodes_split ? (int) st.cpus.size() : 1;
+    // Z6 (L96): fused sparse down is for small batches; large batches use the NUMA path
+    const bool reading_sparse_down = z6_reading_sparse_on() && reading_map == nullptr && a.by_neuron &&
+        a.n_tokens > 0 && a.n_tokens <= MAX_TASK && a.n_used > 0;
+    const bool reading_split = z6_reading_sparse_on() && a.n_tokens > 0 && a.n_used > 0 && reading_nodes_split &&
+        (!a.by_neuron || !reading_map->part.empty());
     std::unique_lock<std::mutex> compute_lock;
     if (ith == 0 && reading) {
         compute_lock = std::unique_lock<std::mutex>(st.compute_mutex);
@@ -862,6 +894,14 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
         st.s.get((size_t) a.n_tokens*nb_in);
         st.d.get((size_t) a.n_tokens*nb_in);
         st.out.get((size_t) a.n_tokens*a.n_used*a.n_embd);
+        if (reading_split) {
+            const size_t pairs = (size_t) a.n_tokens*a.n_used;
+            GGML_ASSERT(a.n_ff > 0 && pairs <= SIZE_MAX/(size_t) a.n_ff);
+            st.read_hq.get(pairs*a.n_ff);
+            st.read_hs.get(pairs*nb_ff);
+            st.read_hd.get(pairs*nb_ff);
+            st.read_hm.get(pairs*nb_ff);
+        }
         st.next.store(0, std::memory_order_relaxed);
         st.hot_active = false;
         st.hot_call   = {};
@@ -946,6 +986,24 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
         std::sort(st.tasks.begin(), st.tasks.end(), [](const llama_z6_moe_cpu::task & x, const llama_z6_moe_cpu::task & y) {
             return x.n != y.n ? x.n > y.n : x.first < y.first;
         });
+        if (reading_split) {
+            const int max_task = READ_NUMA_MAX;
+            st.read_tasks.clear();
+            for (const auto & t : st.tasks) {
+                if (t.n > max_task) {
+                    continue;
+                }
+                for (int node = 0; node < reading_nodes; ++node) {
+                    auto half = t;
+                    half.node = node;
+                    st.read_tasks.push_back(half);
+                }
+            }
+            st.read_next.reset(new std::atomic<int>[2*reading_nodes]);
+            for (int i = 0; i < 2*reading_nodes; ++i) {
+                st.read_next[i].store(0, std::memory_order_relaxed);
+            }
+        }
         st.hot_active = reading && st.hot_call.device != nullptr && !st.hot_pairs.empty();
         if (timed) { tm[1] = ggml_time_us(); }
     }
@@ -979,12 +1037,133 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
     static thread_local buffer<int32_t> hs;
     static thread_local buffer<float>   hd;
     static thread_local buffer<int32_t> packed;
+    static thread_local buffer<uint32_t> read_masks;
+    static thread_local std::vector<sparse_block> read_blocks;
     sc.get(1);
     packed.get((size_t) PACK*MAX_TASK*std::max(nb_in, nb_ff));
     hq.get((size_t) MAX_TASK*a.n_ff);
     hs.get((size_t) MAX_TASK*nb_ff);
     hd.get((size_t) MAX_TASK*nb_ff);
+    if (reading_sparse_down) {
+        read_masks.get((size_t) MAX_TASK*nb_ff);
+    }
 
+    const bool reading_two_phase = reading_split && !st.read_tasks.empty();
+    if (reading_two_phase) {
+        const int node = (int) ((int64_t) ith*reading_nodes/nth);
+        if (reading_nodes_split && !llama_z6_crew_on()) {
+            const int first = (int) (((int64_t) node*nth + reading_nodes - 1)/reading_nodes);
+            const int last  = (int) (((int64_t) (node + 1)*nth + reading_nodes - 1)/reading_nodes);
+            thread_stay(st, ith, node, ith - first, last - first);
+        }
+        auto hidden = [&](int pair) {
+            return acts{ st.read_hq.p + (size_t) pair*a.n_ff, st.read_hs.p + (size_t) pair*nb_ff, st.read_hd.p + (size_t) pair*nb_ff };
+        };
+        // Z6 (L96): all the up rows of a node, then a barrier before any down row
+        for (;;) {
+            const int i = st.read_next[node].fetch_add(1, std::memory_order_relaxed);
+            if (i >= (int) st.read_tasks.size()) {
+                break;
+            }
+            const auto & task = st.read_tasks[i];
+            if (task.node != node || (st.hot_active && st.hot_slot[task.expert] >= 0)) {
+                continue;
+            }
+            acts    in [MAX_TASK];
+            acts    hid[MAX_TASK];
+            float * y  [MAX_TASK];
+            alignas(64) float h[MAX_TASK][QK];
+            for (int t = 0; t < task.n; ++t) {
+                const int32_t pair = task.first + t;
+                const int32_t slot = st.list[pair];
+                in [t] = input(slot/a.n_used);
+                hid[t] = hidden(pair);
+            }
+            const uint8_t * up = a.up + (size_t) task.expert*a.nb_up;
+            pack_all(in, task.n, nb_in, packed.p);
+            for (int k = 0; k < 2; ++k) {
+                const auto & r = reading_map->up[(size_t) task.expert*reading_nodes + node];
+                for (int b = r.begin[k]; b < r.end[k]; ++b) {
+                    for (int t = 0; t < task.n; ++t) {
+                        y[t] = h[t];
+                    }
+                    const uint8_t * next = b + 1 < r.end[k] ? up + (size_t) (b + 1)*QK*nb_in*BS : nullptr;
+                    if (a.by_lanes) {
+                        rows_lanes(up + (size_t) b*QK*nb_in*BS, nb_in, packed.p, y, task.n, *sc.p, next);
+                    } else {
+                        rows<NG>(up, b*QK, a.n_embd, packed.p, y, task.n, *sc.p, next);
+                    }
+                    for (int t = 0; t < task.n; ++t) {
+                        const int32_t pair = task.first + t;
+                        quantize_relu2(h[t], st.clamp, hid[t], b);
+                        st.read_hm.p[(size_t) pair*nb_ff + b] = nonzero(hid[t], b);
+                    }
+                }
+            }
+        }
+        barrier(st, nth);
+
+        // Z6 (L96): down rows of the same node, after every up half has finished
+        for (;;) {
+            const int i = st.read_next[reading_nodes + node].fetch_add(1, std::memory_order_relaxed);
+            if (i >= (int) st.read_tasks.size()) {
+                break;
+            }
+            const auto & task = st.read_tasks[i];
+            if (task.node != node || (st.hot_active && st.hot_slot[task.expert] >= 0)) {
+                continue;
+            }
+            acts    hid[MAX_TASK];
+            float * y  [MAX_TASK];
+            for (int t = 0; t < task.n; ++t) {
+                hid[t] = hidden(task.first + t);
+            }
+            const uint8_t * down = a.down + (size_t) task.expert*a.nb_down;
+            pack_all(hid, task.n, nb_ff, packed.p);
+            if (a.by_neuron) {
+                const int p = reading_map->part[(size_t) task.expert*reading_nodes + node];
+                for (int t = 0; t < task.n; ++t) {
+                    y[t] = st.out.p + (size_t) st.list[task.first + t]*a.n_embd + p*SR;
+                }
+                const uint8_t * w = down + (size_t) p*nb_ff*SU;
+                if (task.n <= READ_SPARSE_MAX) {
+                    read_blocks.clear();
+                    for (int t = 0; t < task.n; ++t) {
+                        memset(y[t], 0, SR*sizeof(float));
+                        const int32_t pair = task.first + t;
+                        for (int b = 0; b < nb_ff; ++b) {
+                            const uint32_t mask = st.read_hm.p[(size_t) pair*nb_ff + b];
+                            if (mask != 0) {
+                                read_blocks.push_back({ w + (size_t) b*SU, hid[t].q + b*QK, y[t], mask, hid[t].s[b], hid[t].d[b], 0, SP });
+                            }
+                        }
+                    }
+                    sparse_run(read_blocks.data(), read_blocks.size());
+                } else {
+                    sparse_part(w, nb_ff, packed.p, y, task.n, *sc.p, nullptr);
+                }
+            } else {
+                const auto & runs = reading_map->down[(size_t) task.expert*reading_nodes + node];
+                for (int k = 0; k < 2; ++k) {
+                    int r = runs.begin[k];
+                    while (r < runs.end[k]) {
+                        const bool two = r + 1 < runs.end[k];
+                        for (int t = 0; t < task.n; ++t) {
+                            y[t] = st.out.p + (size_t) st.list[task.first + t]*a.n_embd + r*NR;
+                        }
+                        if (two) {
+                            const uint8_t * next = r + 2 < runs.end[k] ? down + (size_t) (r + 2)*NR*nb_ff*BS : nullptr;
+                            rows<NG>(down, r*NR, a.n_ff, packed.p, y, task.n, *sc.p, next);
+                            r += 2;
+                        } else {
+                            rows<1>(down, r*NR, a.n_ff, packed.p, y, task.n, *sc.p, nullptr);
+                            ++r;
+                        }
+                    }
+                }
+            }
+        }
+    }
     for (;;) {
         const int i = st.next.fetch_add(1, std::memory_order_relaxed);
         if (i >= (int) st.tasks.size()) {
@@ -992,6 +1171,9 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
         }
         const auto & task = st.tasks[i];
         if (st.hot_active && st.hot_slot[task.expert] >= 0) {
+            continue;
+        }
+        if (reading_two_phase && task.n <= READ_NUMA_MAX) {
             continue;
         }
 
@@ -1024,8 +1206,15 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
             } else {
                 rows<NG>(up, b*QK, a.n_embd, packed.p, y, task.n, *sc.p, next);
             }
-            for (int t = 0; t < task.n; ++t) {
-                quantize_relu2(h[t], st.clamp, hid[t], b);
+            if (reading_sparse_down) {
+                for (int t = 0; t < task.n; ++t) {
+                    quantize_relu2(h[t], st.clamp, hid[t], b);
+                    read_masks.p[(size_t) t*nb_ff + b] = nonzero(hid[t], b);
+                }
+            } else {
+                for (int t = 0; t < task.n; ++t) {
+                    quantize_relu2(h[t], st.clamp, hid[t], b);
+                }
             }
         }
         pack_all(hid, task.n, nb_ff, packed.p);
@@ -1034,7 +1223,21 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
                 y[t] = st.out.p + (size_t) st.list[task.first + t]*a.n_embd + p*SR;
             }
             const uint8_t * w = down + (size_t) p*nb_ff*SU;
-            sparse_part(w, nb_ff, packed.p, y, task.n, *sc.p, (p + 1)*SR < a.n_embd ? w + (size_t) nb_ff*SU : next_up);
+            if (reading_sparse_down && task.n <= READ_SPARSE_MAX) {
+                read_blocks.clear();
+                for (int t = 0; t < task.n; ++t) {
+                    memset(y[t], 0, SR*sizeof(float));
+                    for (int b = 0; b < nb_ff; ++b) {
+                        const uint32_t mask = read_masks.p[(size_t) t*nb_ff + b];
+                        if (mask != 0) {
+                            read_blocks.push_back({ w + (size_t) b*SU, hid[t].q + b*QK, y[t], mask, hid[t].s[b], hid[t].d[b], 0, SP });
+                        }
+                    }
+                }
+                sparse_run(read_blocks.data(), read_blocks.size());
+            } else {
+                sparse_part(w, nb_ff, packed.p, y, task.n, *sc.p, (p + 1)*SR < a.n_embd ? w + (size_t) nb_ff*SU : next_up);
+            }
         }
         for (int r = 0; !a.by_neuron && r < a.n_embd; r += QK) {
             for (int t = 0; t < task.n; ++t) {

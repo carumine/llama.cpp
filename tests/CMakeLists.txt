@@ -394,6 +394,12 @@ llama_build_and_test(test-moe-cache-ops.cpp)
 # Z6 indexer pick with many tokens
 llama_build_and_test(test-z6-lettura.cpp LINK ggml)
 
+# Autonomous CPU reading benchmark; run manually with the required thread/NUMA setup
+llama_build(test-z6-lettura-cpu.cpp LINK llama)
+target_include_directories(test-z6-lettura-cpu PRIVATE ${PROJECT_SOURCE_DIR}/src)
+find_package(OpenMP REQUIRED)
+target_link_libraries(test-z6-lettura-cpu PRIVATE OpenMP::OpenMP_CXX)
+
 # Hot expert batches with many pairs
 llama_build_and_test(test-z6-caldi.cpp LINK ggml)
 
