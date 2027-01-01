@@ -835,7 +835,7 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
     const bool reading = st.peer != nullptr && st.peer->hot_reading(a.up_tensor);
     std::unique_lock<std::mutex> compute_lock;
     if (ith == 0 && reading) {
-        compute_lock.lock();
+        compute_lock = std::unique_lock<std::mutex>(st.compute_mutex);
     }
 
     // the first thread allocates, then lists the tokens of each expert while the others quantize the input
