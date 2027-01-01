@@ -7,6 +7,8 @@
 #include "mma.cuh"
 
 #include <climits>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 namespace ggml_cuda_gated_delta_net_mma {
@@ -151,7 +153,7 @@ template <int R, int C> __device__ __forceinline__ void store(matrix<R, C> & m, 
 // Each block owns V independent value columns and advances by C tokens.
 // Keep recurrent state in FP32; pack high/residual BF16 operands inside the block.
 // T: type of q, k and v
-template <typename T, int C, int V, int BLOCKS = 1>
+template <typename T, int C, int V, int BLOCKS = 1, bool STORES = false, bool KEEP_STATE = false>
 static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_mma_args<T> a) {
 #if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -231,10 +233,39 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
             } else {
                 read_qk(t0 + t, q, k);
             }
+            if constexpr (STORES) {
+                if (a.st[0] != nullptr && slice == 0 && t0 + t < a.n_tokens) {
+                    float * dk = a.st[0] + seq*a.st3[0] + (t0 + t)*a.st2[0] + (h % a.H_k)*D + d;
+                    dk[0] = k.x;
+                    dk[1] = k.y;
+                    dk[2] = k.z;
+                    dk[3] = k.w;
+                }
+            }
             s.q.store2(t, d, make_float2(q.x * a.scale, q.y * a.scale));
             s.q.store2(t, d + 2, make_float2(q.z * a.scale, q.w * a.scale));
             s.k.store2(t, d, make_float2(k.x, k.y));
             s.k.store2(t, d + 2, make_float2(k.z, k.w));
+        }
+        if constexpr (STORES) {
+            if (a.st[1] != nullptr || a.st[2] != nullptr || a.st[3] != nullptr) {
+                for (int t = 0; t < valid; ++t) {
+                    if (a.st[1] != nullptr) {
+                        for (int col = tid; col < V; col += warps*warp_size) {
+                            a.st[1][seq*a.st3[1] + (t0 + t)*a.st2[1] + h*D + v0 + col] =
+                                ggml_cuda_cast<float>(a.v[voff + (t0 + t)*a.sv2 + v0 + col]);
+                        }
+                    }
+                    if (tid == 0 && slice == 0 && h < a.H_k) {
+                        if (a.st[2] != nullptr) {
+                            a.st[2][seq*a.st3[2] + (t0 + t)*a.st2[2] + h] = a.g[goff + (t0 + t)*a.sb2];
+                        }
+                        if (a.st[3] != nullptr) {
+                            a.st[3][seq*a.st3[3] + (t0 + t)*a.st2[3] + h] = a.beta[goff + (t0 + t)*a.sb2];
+                        }
+                    }
+                }
+            }
         }
         // Load gates in parallel before the FP32 prefix scan.
         if (warp == 0) {
@@ -401,14 +432,16 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         }
         __syncthreads();
     }
+    if constexpr (!KEEP_STATE) {
 #pragma unroll
-    for (int j = 0; j < PER_WARP; ++j) {
-        const int ti = warp + j * warps;
-        const int r = (ti / (V / N)) * 16;
-        const int c = (ti % (V / N)) * N;
+        for (int j = 0; j < PER_WARP; ++j) {
+            const int ti = warp + j * warps;
+            const int r = (ti / (V / N)) * 16;
+            const int c = (ti % (V / N)) * N;
 #pragma unroll
-        for (int i = 0; i < acc::ne; ++i) {
-            a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
+            for (int i = 0; i < acc::ne; ++i) {
+                a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
+            }
         }
     }
 #else
@@ -426,11 +459,19 @@ static bool init(int device) {
         if (sizeof(shared<C, V>) > ggml_cuda_info().devices[device].smpbo) {
             return;
         }
-        const auto status = cudaFuncSetAttribute((const void *) gdn_single<T, C, V, BLOCKS>,
-                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared<C, V>));
-        available[device] = status == cudaSuccess;
-        if (status != cudaSuccess) {
-            (void) cudaGetLastError();
+        available[device] = true;
+        const auto set_attribute = [&](const void * kernel) {
+            const auto status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared<C, V>));
+            if (status != cudaSuccess) {
+                available[device] = false;
+                (void) cudaGetLastError();
+            }
+        };
+        set_attribute((const void *) gdn_single<T, C, V, BLOCKS, false, false>);
+        if constexpr (C == 16 && V == 128) {
+            set_attribute((const void *) gdn_single<T, C, V, BLOCKS, false, true>);
+            set_attribute((const void *) gdn_single<T, C, V, BLOCKS, true, false>);
+            set_attribute((const void *) gdn_single<T, C, V, BLOCKS, true, true>);
         }
     });
     return available[device];
@@ -440,14 +481,42 @@ enum class gdn_path {
     ar,
     slice32_one_block,
     slice32_two_blocks,
+    slice32_four_blocks,
     slice64,
+    slice64_two_blocks,
     whole_head
 };
+
+static int gdn_z6_blocks_form() {
+    const char * value = getenv("GGML_Z6_DELTA_BLOCCHI");
+    if (value == nullptr || atoi(value) == 0) {
+        return 0;
+    }
+    if (strcmp(value, "16x128") == 0) {
+        return 1;
+    }
+    if (strcmp(value, "16x64x2") == 0) {
+        return 2;
+    }
+    if (strcmp(value, "16x32x2") == 0) {
+        return 3;
+    }
+    if (strcmp(value, "16x32x4") == 0) {
+        return 4;
+    }
+    return -1;
+}
+
+static bool gdn_z6_blocks_enabled() {
+    return gdn_z6_blocks_form() != 0;
+}
 
 template <typename T>
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> & a) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < 64 ||
+    const bool legacy_heads = a.H_k == 16 && (a.H == 16 || a.H == 32 || a.H == 48 || a.H == 64);
+    const bool z6_heads = gdn_z6_blocks_enabled() && a.H == a.H_k && a.H >= 8 && a.H <= 64 && a.H%8 == 0;
+    if (!a.eligible || (!legacy_heads && !z6_heads) || a.n_tokens < 64 ||
         a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 || a.n_seqs > INT_MAX / (a.H * 4)) {
         return gdn_path::ar;
     }
@@ -482,6 +551,19 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
          info.cc != GGML_CUDA_CC_BLACKWELL && info.cc != GGML_CUDA_CC_GB10)) {
         return gdn_path::ar;
     }
+    const int form = gdn_z6_blocks_form();
+    if (form == 1) {
+        return init<T, 16, 128>(device) ? gdn_path::whole_head : gdn_path::ar;
+    }
+    if (form == 2) {
+        return init<T, 16, 64, 2>(device) ? gdn_path::slice64_two_blocks : gdn_path::ar;
+    }
+    if (form == 3) {
+        return init<T, 16, 32, 2>(device) ? gdn_path::slice32_two_blocks : gdn_path::ar;
+    }
+    if (form == 4) {
+        return init<T, 16, 32, 4>(device) ? gdn_path::slice32_four_blocks : gdn_path::ar;
+    }
     // Value splitting pays off when whole heads leave at least half the SMs idle.
     if (a.H * a.n_seqs * 2 <= info.nsm) {
         // A grid that already fits in one wave benefits from a larger register budget.
@@ -493,12 +575,37 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
     return init<T, 16, 128>(device) ? gdn_path::whole_head : gdn_path::ar;
 #endif // GGML_USE_HIP
 }
+
+template <typename T, bool STORES, bool KEEP_STATE>
+static void launch_gdn_path(int device, gdn_path path, const ggml_cuda_gdn_mma_args<T> & a, cudaStream_t stream) {
+#ifdef GGML_USE_HIP
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    gdn_single<T, 16, 64, 1, STORES, KEEP_STATE><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
+#else
+    if (path == gdn_path::slice64_two_blocks) {
+        gdn_single<T, 16, 64, 2, STORES, KEEP_STATE><<<a.H * a.n_seqs * 2, dim3(32, 8), sizeof(shared<16, 64>), stream>>>(a);
+    } else if (path == gdn_path::slice32_four_blocks) {
+        gdn_single<T, 16, 32, 4, STORES, KEEP_STATE><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
+    } else if (path == gdn_path::slice32_two_blocks) {
+        gdn_single<T, 16, 32, 2, STORES, KEEP_STATE><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
+    } else if (path == gdn_path::slice32_one_block) {
+        gdn_single<T, 16, 32, 1, STORES, KEEP_STATE><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
+    } else {
+        gdn_single<T, 16, 128, 1, STORES, KEEP_STATE><<<a.H * a.n_seqs, dim3(32, 8), sizeof(shared<16, 128>), stream>>>(a);
+    }
+#endif // GGML_USE_HIP
+}
 }  // namespace
 using namespace ggml_cuda_gated_delta_net_mma;
 
 template <typename T>
 bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args<T> & a) {
-    return a.state_out && select_gdn_mma_path(device, a) != gdn_path::ar;
+    if (!a.state_out) {
+        return false;
+    }
+    const bool stores = a.st[0] != nullptr || a.st[1] != nullptr || a.st[2] != nullptr || a.st[3] != nullptr;
+    const auto path = select_gdn_mma_path(device, a);
+    return path != gdn_path::ar && (path == gdn_path::whole_head || (!stores && !a.keep_state));
 }
 
 template <typename T>
@@ -510,18 +617,21 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, c
     if (path == gdn_path::ar) {
         return false;
     }
-#ifdef GGML_USE_HIP
-    const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    gdn_single<T, 16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
-#else
-    if (path == gdn_path::slice32_two_blocks) {
-        gdn_single<T, 16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
-    } else if (path == gdn_path::slice32_one_block) {
-        gdn_single<T, 16, 32, 1><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
-    } else {
-        gdn_single<T, 16, 128><<<a.H * a.n_seqs, dim3(32, 8), sizeof(shared<16, 128>), stream>>>(a);
+    const bool stores = a.st[0] != nullptr || a.st[1] != nullptr || a.st[2] != nullptr || a.st[3] != nullptr;
+    if ((stores || a.keep_state) && path != gdn_path::whole_head) {
+        return false;
     }
-#endif // GGML_USE_HIP
+    if (stores) {
+        if (a.keep_state) {
+            launch_gdn_path<T, true, true>(device, path, a, stream);
+        } else {
+            launch_gdn_path<T, true, false>(device, path, a, stream);
+        }
+    } else if (a.keep_state) {
+        launch_gdn_path<T, false, true>(device, path, a, stream);
+    } else {
+        launch_gdn_path<T, false, false>(device, path, a, stream);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

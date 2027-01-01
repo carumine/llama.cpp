@@ -312,7 +312,261 @@ static bool run_case(
     return ok;
 }
 
+// Z6 (L98): raw gated delta net cases, without the model prologue
+struct delta_input {
+    int steps;
+    int heads;
+    int value_width;
+    std::vector<float> q, k, v, g, beta, state;
+};
+
+static delta_input make_delta_input(int steps, int heads, int value_width, uint32_t seed) {
+    delta_input in;
+    in.steps = steps;
+    in.heads = heads;
+    in.value_width = value_width;
+    const bool packed_layout = steps%3 == 0 && value_width == 64;
+    const int64_t qkv = int64_t(DIM)*heads*steps;
+    const int64_t gates = int64_t(heads)*steps;
+    in.q.resize(qkv);
+    in.k.resize(qkv);
+    in.v.resize(qkv);
+    in.g.resize(gates);
+    in.beta.resize(gates);
+    in.state.resize(int64_t(DIM)*DIM*heads);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (int t = 0; t < steps; ++t) {
+        for (int h = 0; h < heads; ++h) {
+            for (int d = 0; d < DIM; ++d) {
+                const int64_t i = int64_t(d) + DIM*(h + heads*t);
+                const float q = dist(rng);
+                in.q[i] = packed_layout && t%3 != 2 ? 0.0f : q;
+                in.k[i] = dist(rng);
+                in.v[i] = d < value_width ? dist(rng) : 0.0f;
+            }
+            double q_norm = 0.0, k_norm = 0.0;
+            for (int d = 0; d < DIM; ++d) {
+                const int64_t i = int64_t(d) + DIM*(h + heads*t);
+                q_norm += double(in.q[i])*in.q[i];
+                k_norm += double(in.k[i])*in.k[i];
+            }
+            const float q_scale = q_norm > 0.0 ? 1.0f/std::sqrt(float(q_norm)) : 1.0f;
+            const float k_scale = 1.0f/std::sqrt(float(k_norm));
+            for (int d = 0; d < DIM; ++d) {
+                const int64_t i = int64_t(d) + DIM*(h + heads*t);
+                in.q[i] *= q_scale;
+                in.k[i] *= k_scale;
+            }
+            const int64_t b = h + heads*t;
+            in.beta[b] = 0.05f + 0.9f*(rng() % 1000)/1000.0f;
+            in.g[b] = t%3 == 0 ? -0.01f : 0.0f;
+        }
+    }
+    for (int h = 0; h < heads; ++h) {
+        for (int j = 0; j < DIM; ++j) {
+            for (int i = 0; i < DIM; ++i) {
+                const int64_t x = i + DIM*(j + DIM*h);
+                in.state[x] = packed_layout && j >= 64 ? 0.0f : 0.05f*dist(rng);
+            }
+        }
+    }
+    return in;
+}
+
+static double delta_median(std::vector<double> values, double & maximum) {
+    if (values.empty()) {
+        maximum = 0.0;
+        return 0.0;
+    }
+    std::sort(values.begin(), values.end());
+    maximum = values.back();
+    return (values[(values.size()-1)/2] + values[values.size()/2])*0.5;
+}
+
+static bool delta_check_output(const delta_input & in, const std::vector<uint8_t> & raw) {
+    const int steps = in.steps, heads = in.heads;
+    std::vector<float> expected(size_t(steps)*heads*DIM + size_t(heads)*DIM*DIM, 0.0f);
+    const float scale = 1.0f/std::sqrt(float(DIM));
+    std::vector<double> rel_out, rel_state;
+    for (int h = 0; h < heads; ++h) {
+        std::vector<double> s(size_t(DIM)*DIM);
+        for (int j = 0; j < DIM; ++j) {
+            for (int i = 0; i < DIM; ++i) {
+                s[size_t(i)*DIM+j] = in.state[i + DIM*(j + DIM*h)];
+            }
+        }
+        for (int t = 0; t < steps; ++t) {
+            const int64_t row = int64_t(t)*heads + h;
+            const double decay = std::exp(double(in.g[row]));
+            const double beta = in.beta[row];
+            for (int j = 0; j < DIM; ++j) {
+                double kv = 0.0;
+                for (int i = 0; i < DIM; ++i) {
+                    kv += s[size_t(i)*DIM+j]*in.k[int64_t(row)*DIM+i];
+                }
+                const double delta = (in.v[int64_t(row)*DIM+j] - decay*kv)*beta;
+                for (int i = 0; i < DIM; ++i) {
+                    s[size_t(i)*DIM+j] = decay*s[size_t(i)*DIM+j] + in.k[int64_t(row)*DIM+i]*delta;
+                }
+                double y = 0.0;
+                for (int i = 0; i < DIM; ++i) {
+                    y += s[size_t(i)*DIM+j]*in.q[int64_t(row)*DIM+i];
+                }
+                expected[size_t(row)*DIM+j] = float(y*scale);
+            }
+        }
+        for (int j = 0; j < DIM; ++j) {
+            for (int i = 0; i < DIM; ++i) {
+                expected[size_t(steps)*heads*DIM + size_t(h)*DIM*DIM + j*DIM+i] = float(s[size_t(i)*DIM+j]);
+            }
+        }
+    }
+    const float * actual = reinterpret_cast<const float *>(raw.data());
+    for (size_t i = 0; i < size_t(steps)*heads*DIM; ++i) {
+        if (expected[i] != 0.0f) {
+            const double denominator = std::max(std::fabs(double(expected[i])), 1e-6);
+            rel_out.push_back(std::fabs(double(actual[i])-expected[i])/denominator);
+        }
+    }
+    for (size_t i = size_t(steps)*heads*DIM; i < expected.size(); ++i) {
+        if (expected[i] != 0.0f) {
+            const double denominator = std::max(std::fabs(double(expected[i])), 1e-6);
+            rel_state.push_back(std::fabs(double(actual[i])-expected[i])/denominator);
+        }
+    }
+    double out_max = 0.0, state_max = 0.0;
+    const double out_median = delta_median(rel_out, out_max);
+    const double state_median = delta_median(rel_state, state_max);
+    std::printf("delta reference steps=%d heads=%d out_median_rel=%.9g out_max_rel=%.9g state_median_rel=%.9g state_max_rel=%.9g\n",
+        steps, heads, out_median, out_max, state_median, state_max);
+    return out_median < 3e-5 && state_median < 3e-5;
+}
+
+static uint64_t delta_hash(const std::vector<uint8_t> & data) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (uint8_t x : data) {
+        hash = (hash ^ x)*1099511628211ULL;
+    }
+    return hash;
+}
+
+static int delta_run_case(ggml_backend_t backend, ggml_backend_dev_t dev, int steps, int heads, int value_width,
+        int runs, bool benchmark, bool packed, bool check) {
+    ggml_init_params params = { ggml_tensor_overhead()*16 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        return 1;
+    }
+    ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, DIM, heads, steps, 1);
+    ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, DIM, heads, steps, 1);
+    ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, DIM, heads, steps, 1);
+    ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, heads, steps, 1);
+    ggml_tensor * beta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, heads, steps, 1);
+    ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, DIM, DIM, heads, 1);
+    ggml_tensor * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+    if (packed) {
+        out->op_params[3] = 1;
+    }
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+    if (!ggml_backend_supports_op(backend, out)) {
+        ggml_free(ctx);
+        return 0;
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buffer) {
+        ggml_free(ctx);
+        return 1;
+    }
+    delta_input in = make_delta_input(steps, heads, value_width, 1234 + steps);
+    ggml_backend_tensor_set(q, in.q.data(), 0, ggml_nbytes(q));
+    ggml_backend_tensor_set(k, in.k.data(), 0, ggml_nbytes(k));
+    ggml_backend_tensor_set(v, in.v.data(), 0, ggml_nbytes(v));
+    ggml_backend_tensor_set(g, in.g.data(), 0, ggml_nbytes(g));
+    ggml_backend_tensor_set(beta, in.beta.data(), 0, ggml_nbytes(beta));
+    ggml_backend_tensor_set(state, in.state.data(), 0, ggml_nbytes(state));
+    std::vector<double> samples;
+    uint64_t hash = 0;
+    bool ok = true;
+    for (int i = 0; i < runs + 2; ++i) {
+        const auto begin = std::chrono::steady_clock::now();
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buffer);
+            ggml_free(ctx);
+            return 1;
+        }
+        ggml_backend_synchronize(backend);
+        const auto end = std::chrono::steady_clock::now();
+        if (i >= 2) {
+            samples.push_back(std::chrono::duration<double, std::milli>(end - begin).count());
+        }
+        if (!benchmark && i == 2) {
+            std::vector<uint8_t> raw(ggml_nbytes(out));
+            ggml_backend_tensor_get(out, raw.data(), 0, raw.size());
+            hash = delta_hash(raw);
+            if (check) {
+                ok = delta_check_output(in, raw);
+            }
+        }
+    }
+    std::sort(samples.begin(), samples.end());
+    size_t free_bytes = 0, total_bytes = 0;
+    ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+    if (benchmark) {
+        std::printf("delta benchmark steps=%d heads=%d value_width=%d packed=%d median_ms=%.3f runs=%d buffer_MiB=%.2f free_MiB=%.2f\n",
+            steps, heads, value_width, packed, samples[samples.size()/2], runs,
+            ggml_backend_buffer_get_size(buffer)/1048576.0, free_bytes/1048576.0);
+    } else {
+        std::printf("delta hash steps=%d heads=%d value_width=%d packed=%d hash=%016llx buffer_MiB=%.2f free_MiB=%.2f\n",
+            steps, heads, value_width, packed, (unsigned long long) hash,
+            ggml_backend_buffer_get_size(buffer)/1048576.0, free_bytes/1048576.0);
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok ? 0 : 1;
+}
+
+static int delta_main(int argc, char ** argv) {
+    const bool benchmark = std::strcmp(argv[1], "--delta-bench") == 0;
+    const bool check = std::strcmp(argv[1], "--delta-check") == 0;
+    if ((benchmark ? argc < 6 : argc < 5) || (!benchmark && std::strcmp(argv[1], "--delta-hash") != 0 && !check)) {
+        std::fprintf(stderr, "usage: %s --delta-hash|--delta-check|--delta-bench steps heads value_width [runs] [packed]\n", argv[0]);
+        return 2;
+    }
+    const int steps = atoi(argv[2]);
+    const int heads = atoi(argv[3]);
+    const int value_width = atoi(argv[4]);
+    const int runs = benchmark ? atoi(argv[5]) : 1;
+    const int packed_arg = benchmark ? 6 : 5;
+    const bool packed = argc > packed_arg && atoi(argv[packed_arg]) != 0;
+    if (steps <= 0 || heads <= 0 || value_width <= 0 || value_width > DIM || runs <= 0 ||
+            (packed && (steps%3 != 0 || value_width != 64))) {
+        return 2;
+    }
+    ggml_backend_load_all();
+    int failures = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        if (!backend) {
+            ++failures;
+            continue;
+        }
+        std::printf("%s\n", ggml_backend_dev_name(dev));
+        failures += delta_run_case(backend, dev, steps, heads, value_width, runs, benchmark, packed, check);
+        ggml_backend_free(backend);
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
+    if (argc > 1 && (std::strcmp(argv[1], "--delta-hash") == 0 || std::strcmp(argv[1], "--delta-check") == 0 || std::strcmp(argv[1], "--delta-bench") == 0)) {
+        return delta_main(argc, argv);
+    }
     const char * mode_env = getenv("LLAMA_Z6_INDICE_LETTURA");
     const int mode = mode_env && mode_env[0] == '2' && mode_env[1] == '\0' ? 2 : 1;
     if (!mode_env) {

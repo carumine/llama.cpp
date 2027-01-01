@@ -7,6 +7,7 @@
 #include "ggml-cuda/convert.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 
 constexpr int gdn_cols_per_warp = 4;
 
@@ -502,7 +503,7 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
         (int64_t) (beta->nb[2] / sizeof(float)),
         (int64_t) (beta->nb[3] / sizeof(float)),
         1.0f / sqrtf((float) S_v),
-        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && S_v == 128 && q->ne[0] == 128,
+        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) <= 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && S_v == 128 && q->ne[0] == 128,
     };
 }
 
@@ -511,6 +512,14 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
     if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1 || dst->src[0]->type != GGML_TYPE_F32) {
         return false;
     }
+#ifndef GGML_USE_HIP
+    const char * z6_blocks_env = getenv("GGML_Z6_DELTA_BLOCCHI");
+    if (z6_blocks_env != nullptr && atoi(z6_blocks_env) != 0 && v->ne[2] >= 64 && v->ne[1] == dst->src[1]->ne[1] &&
+            v->ne[1] >= 8 && v->ne[1] <= 64 && v->ne[1]%8 == 0) {
+        // The blocked kernel reads the normalized inputs; keep the prologue as separate nodes.
+        return false;
+    }
+#endif
     if (dst->src[6] != nullptr) {
         // replay: with the stores the kernel runs all the tokens of the ubatch
         return cache.in_dst[0] != nullptr;
@@ -600,7 +609,13 @@ static void ggml_cuda_op_gated_delta_net_t(
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int K = ggml_get_op_params_i32(dst, 0);
     const bool keep_rs = K > 1;
-    const bool packed = ggml_get_op_params_i32(dst, 3) != 0 && pro == nullptr && !kda && S_v == 128 && H == neqk1 && n_tokens%3 == 0;
+    const char * z6_blocks_env = getenv("GGML_Z6_DELTA_BLOCCHI");
+    const bool z6_blocks = z6_blocks_env != nullptr && atoi(z6_blocks_env) != 0;
+    const bool packed = !z6_blocks && ggml_get_op_params_i32(dst, 3) != 0 && pro == nullptr && !kda && S_v == 128 && H == neqk1 && n_tokens%3 == 0;
+    bool z6_replay = z6_blocks && H == neqk1;
+#ifdef GGML_USE_HIP
+    z6_replay = false;
+#endif
 
     // recurrent state -> gdn_out tail (after attention scores), or the cache when fusing
     float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
@@ -667,25 +682,34 @@ static void ggml_cuda_op_gated_delta_net_t(
     }
 
     if (!src_pend) {
-        if (!packed) {
+        if (!packed && !keep_rs) {
             ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
             args.state_out = state_d;
             if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
                 return;
             }
         }
-    } else if (!packed && !rep.keep && rep.st[0] == nullptr) {
-        // the chunked kernels (not KDA) do not replay: replay the pending tokens into the state output, then
-        // run the new tokens from there in place (each thread reads and writes the same state elements)
+    } else if (!packed && (z6_replay || (!rep.keep && rep.st[0] == nullptr))) {
+        // Replay the pending tokens into the state output, then run the new tokens from there in place.
+        // The Z6 kernel also writes the fused input rows and can preserve the replay state.
         ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
         args.state     = state_d;
         args.state_out = state_d;
+        if (z6_replay) {
+            for (int i = 0; i < 4; ++i) {
+                args.st[i]  = rep.st[i];
+                args.st2[i] = rep.st2[i];
+                args.st3[i] = rep.st3[i];
+            }
+            args.keep_state = rep.keep;
+        }
         if (ggml_cuda_gdn_mma_supported(ctx.device, args)) {
             gdn_replay_args rep_only = rep;
             rep_only.keep = true;
             GDN_LAUNCH_N(false, false, true, 0, rep_only);
-            ggml_cuda_gdn_mma_launch(ctx.device, args, stream);
-            return;
+            if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+                return;
+            }
         }
     }
 

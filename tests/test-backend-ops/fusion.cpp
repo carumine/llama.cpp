@@ -2128,9 +2128,9 @@ struct test_gdn_prologue : public test_case {
     const bool    merged; // beta and alpha are the rows of one matmul
 
     const ggml_type type_conv; // type of the conv output, so of q, k and v
+    const int64_t   n_pend;
 
-    static constexpr int64_t S      = 128;
-    static constexpr int64_t n_pend = 4;
+    static constexpr int64_t S = 128;
 
     std::vector<ggml_tensor *> verify;
 
@@ -2147,12 +2147,15 @@ struct test_gdn_prologue : public test_case {
         if (type_conv != GGML_TYPE_F32) {
             s += "," + VAR_TO_STR(type_conv);
         }
+        if (n_pend != 4) {
+            s += ",n_pend=" + std::to_string(n_pend);
+        }
         return s;
     }
 
     test_gdn_prologue(int64_t head_count = 2, int v_repeat = 2, int64_t n_seq_tokens = 4, int64_t n_seqs = 1, bool replay = true, bool keep = true, bool merged = false,
-            ggml_type type_conv = GGML_TYPE_F32)
-        : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), replay(replay), keep(keep), merged(merged), type_conv(type_conv) {}
+            ggml_type type_conv = GGML_TYPE_F32, int64_t n_pend = 4)
+        : head_count(head_count), v_repeat(v_repeat), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), replay(replay), keep(keep), merged(merged), type_conv(type_conv), n_pend(n_pend) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
@@ -2264,7 +2267,7 @@ struct test_gdn_prologue : public test_case {
             } else if (strcmp(t->name, "n_rep") == 0) {
                 std::vector<int32_t> data(n_seqs);
                 for (int64_t i = 0; i < n_seqs; ++i) {
-                    data[i] = std::uniform_int_distribution<int32_t>(1, n_pend)(rng);
+                    data[i] = std::uniform_int_distribution<int32_t>(1, (int) std::min<int64_t>(n_pend, 4))(rng);
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "pend_k") == 0) {
@@ -4804,6 +4807,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  8, 1, false, false, false));
     test_cases.emplace_back(new test_gdn_prologue(4,  3,  3, 2, false, false, true));
     test_cases.emplace_back(new test_gdn_prologue(16, 3, 65, 1, false, false, false));
+    test_cases.emplace_back(new test_gdn_prologue(24, 1, 65, 1, false, false, false));
+    for (bool keep : { true, false }) {
+        test_cases.emplace_back(new test_gdn_prologue(24, 1, 65, 1, true, keep, false));
+        test_cases.emplace_back(new test_gdn_prologue(24, 1, 4, 1, true, keep, false));
+        test_cases.emplace_back(new test_gdn_prologue(24, 1, 65, 1, true, keep, false, GGML_TYPE_F32, 128));
+    }
     // BF16 q, k, v: the prologue is not fused, the stores are
     test_cases.emplace_back(new test_gdn_prologue(16, 2,  4, 1, true,  true,  false, GGML_TYPE_BF16));
 

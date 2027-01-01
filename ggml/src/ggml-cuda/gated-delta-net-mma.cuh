@@ -33,6 +33,12 @@ struct ggml_cuda_gdn_mma_args {
     int64_t sb3;
     float   scale;
     bool    eligible;
+
+    // Z6 (L98): optional input stores and replay-state preservation.
+    float * st[4] = {};
+    int64_t st2[4] = {};
+    int64_t st3[4] = {};
+    bool keep_state = false;
 };
 
 // true when ggml_cuda_gdn_mma_launch would run the chunked kernel for these args

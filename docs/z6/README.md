@@ -21,6 +21,7 @@ companion variables described in the source.
 | Variable | Default | Effect |
 |---|---|---|
 | `GGML_Z6_F32_BF16` | off | Read eligible F32 weights as BF16 when their low bits are zero; exact `1`. |
+| `GGML_Z6_DELTA_BLOCCHI` | off | Use the blocked GDN kernel for eligible reading batches; exact `1` selects the best form, or `16x128`, `16x64x2`, `16x32x2`, `16x32x4` for tests. |
 | `GGML_Z6_HOST_DIRETTA` | off | Execute host calls directly on the CUDA runtime thread; exact `1`, or host signals enabled. |
 | `GGML_Z6_HOST_PRIMA` | off | Queue host inputs of a split before device inputs; exact `1`. |
 | `GGML_Z6_HOST_SEGNALI` | off | Exchange host/device signals through host memory; exact `1`. |
