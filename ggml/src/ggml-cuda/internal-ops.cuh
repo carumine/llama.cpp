@@ -10,6 +10,9 @@
 
 bool ggml_cuda_internal_op_supported(const ggml_tensor * op);
 
+// true if the kernels depend on values in host memory that change from call to call (sizes, number of passes): a captured graph would repeat the old ones
+bool ggml_cuda_internal_op_varies(const ggml_tensor * op);
+
 // false if the node is not an internal op of this backend
 bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 

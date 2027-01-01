@@ -2602,6 +2602,12 @@ bool ggml_cuda_internal_op_supported(const ggml_tensor * op) {
     return iop != nullptr && iop->supported(op);
 }
 
+bool ggml_cuda_internal_op_varies(const ggml_tensor * op) {
+    const ggml_cuda_internal_op * iop = ggml_cuda_internal_op_find(op);
+    // with 3 sources ggml_internal_hot_rows is the same op
+    return iop != nullptr && (strcmp(iop->id, "ggml_internal_hot_batch") == 0 || (strcmp(iop->id, "ggml_internal_hot_rows") == 0 && op->src[3] == nullptr));
+}
+
 bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_cuda_internal_op * iop = ggml_cuda_internal_op_find(dst);
     if (iop == nullptr) {

@@ -161,6 +161,24 @@ int main(int argc, char ** argv) {
             nonzero += y[i] != 0.0f;
         }
         ok = ok && nonzero > 0;
+
+        // the same graph again, with other numbers of pairs in the call: the results are those of this call, not of one that was captured
+        const std::vector<float> first(y, y + n_pairs*N_EMBD);
+        const int again[] = { 2, 2, 4, 1, 3, 4 };
+        for (int n : again) {
+            std::memset(y, 0, y_bytes);
+            call.n_pairs = n;
+            jobs[2]      = n;
+            ok = ok && ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS;
+            ggml_backend_synchronize(backend);
+            const bool same = std::memcmp(y, first.data(), (size_t) n*N_EMBD*sizeof(float)) == 0;
+            bool rest = true;
+            for (int i = n*N_EMBD; i < n_pairs*N_EMBD; ++i) {
+                rest = rest && y[i] == 0.0f;
+            }
+            std::printf("  again with %d pairs: %s\n", n, same && rest ? "OK" : "FAIL");
+            ok = ok && same && rest;
+        }
         std::printf("shared hot graph: tokens=%d %s, nonzero=%zu\n", n_tokens, ok ? "OK" : "FAIL", nonzero);
     }
 
