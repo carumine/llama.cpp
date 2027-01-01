@@ -22,6 +22,8 @@
 
 static const llama_token APRE   = 1;
 static const llama_token CHIUDE = 2;
+static const llama_token NL     = 8001; // fine della riga
+static const llama_token FENCE  = 8002; // apre/chiude un blocco di codice (```)
 
 static llama_tokens testo(size_t n, uint32_t seme) {
     std::mt19937 rng(seme);
@@ -54,6 +56,26 @@ static common_anticopia guardia(const std::vector<llama_tokens> & passati, bool 
     }
     for (auto t : fuori) {
         g.accetta_prompt(t);
+    }
+    if (prompt_aperto) {
+        g.accetta_prompt(APRE);
+    }
+    return g;
+}
+
+// come guardia(), ma con la feature riga: NL finisce la riga, FENCE apre/chiude un blocco di codice
+static common_anticopia guardia_r(const std::vector<llama_tokens> & passati, int riga, bool prompt_aperto = false) {
+    common_anticopia_params p = parametri(4);
+    p.riga       = riga;
+    p.deviazioni = 1;
+    common_anticopia g(nullptr, p, { APRE }, { { CHIUDE } }, FRASE, { NL }, { FENCE });
+    for (const auto & passato : passati) {
+        g.accetta_prompt(APRE);
+        for (auto t : passato) {
+            g.accetta_prompt(t);
+        }
+        g.accetta_prompt(CHIUDE);
+        g.accetta_prompt(7);
     }
     if (prompt_aperto) {
         g.accetta_prompt(APRE);
@@ -226,6 +248,120 @@ static void prova_deviazione() {
     printf("deviazione: ok\n");
 }
 
+// LLAMA_Z6_ANTICOPIA_RIGA: la frase della deviazione aspetta la fine della riga, al massimo n token
+static void prova_riga() {
+    const auto a = testo(3000, 1);
+    const auto b = testo(3000, 2);
+    const size_t w = parametri().finestra;
+
+    { // variabile spenta: come prima, alla decisione la frase è forzata subito
+        auto g = guardia_r({ a }, 0);
+        g.accetta_generato(APRE);
+        size_t p = 0;
+        common_anticopia::esito e = common_anticopia::NIENTE;
+        for (size_t i = 0; i < w; i++) {
+            e = g.accetta_generato(a[p++]);
+        }
+        assert(e == common_anticopia::DEVIA && p == w);
+        assert(forzato(g) == FRASE[0]);
+    }
+    { // taglio a metà riga: la frase aspetta il fine riga, intanto niente è forzato
+        auto g = guardia_r({ a }, 8);
+        g.accetta_generato(APRE);
+        size_t p = 0;
+        while (!g.in_attesa()) {
+            assert(g.accetta_generato(a[p++]) == common_anticopia::NIENTE);
+            assert(p <= w + 8);
+        }
+        assert(p == w);
+        assert(forzato(g) == -1);
+        assert(g.accetta_generato(a[p++]) == common_anticopia::NIENTE);
+        assert(g.accetta_generato(a[p++]) == common_anticopia::NIENTE);
+        assert(forzato(g) == -1 && g.in_attesa());
+        assert(g.accetta_generato(NL) == common_anticopia::DEVIA);
+        assert(!g.in_attesa() && forzato(g) == FRASE[0]);
+        for (size_t i = 0; i < FRASE.size(); i++) {
+            assert(forzato(g) == FRASE[i]);
+            assert(g.accetta_generato(FRASE[i]) == common_anticopia::NIENTE);
+        }
+        assert(forzato(g) == -1);
+    }
+    { // riga che non finisce entro n: alla soglia di token la frase parte lo stesso
+        auto g = guardia_r({ a }, 3);
+        g.accetta_generato(APRE);
+        size_t p = 0;
+        while (!g.in_attesa()) {
+            g.accetta_generato(a[p++]);
+        }
+        for (int i = 0; i < 2; i++) {
+            assert(g.accetta_generato(a[p++]) == common_anticopia::NIENTE);
+            assert(forzato(g) == -1 && g.in_attesa());
+        }
+        assert(g.accetta_generato(a[p++]) == common_anticopia::DEVIA);
+        assert(!g.in_attesa() && forzato(g) == FRASE[0]);
+    }
+    { // blocco di codice aperto: alla fine riga prima si forza la chiusura del blocco, poi la frase
+        auto g = guardia_r({ a }, 8);
+        g.accetta_generato(APRE);
+        g.accetta_generato(FENCE);
+        size_t p = 0;
+        while (!g.in_attesa()) {
+            g.accetta_generato(a[p++]);
+        }
+        assert(g.accetta_generato(NL) == common_anticopia::DEVIA);
+        assert(forzato(g) == FENCE);
+        assert(g.accetta_generato(FENCE) == common_anticopia::NIENTE);
+        for (size_t i = 0; i < FRASE.size(); i++) {
+            assert(forzato(g) == FRASE[i]);
+            assert(g.accetta_generato(FRASE[i]) == common_anticopia::NIENTE);
+        }
+        assert(forzato(g) == -1);
+    }
+    { // blocco aperto e riga non finita entro n: si termina la riga, si chiude il blocco, poi la frase
+        auto g = guardia_r({ a }, 2);
+        g.accetta_generato(APRE);
+        g.accetta_generato(FENCE);
+        size_t p = 0;
+        while (!g.in_attesa()) {
+            g.accetta_generato(a[p++]);
+        }
+        assert(g.accetta_generato(a[p++]) == common_anticopia::NIENTE);
+        assert(g.accetta_generato(a[p++]) == common_anticopia::DEVIA);
+        assert(forzato(g) == NL);
+        assert(g.accetta_generato(NL) == common_anticopia::NIENTE);
+        assert(forzato(g) == FENCE);
+        assert(g.accetta_generato(FENCE) == common_anticopia::NIENTE);
+        for (size_t i = 0; i < FRASE.size(); i++) {
+            assert(forzato(g) == FRASE[i]);
+            assert(g.accetta_generato(FRASE[i]) == common_anticopia::NIENTE);
+        }
+        assert(forzato(g) == -1);
+    }
+    { // salvataggio e ripristino mentre aspetta: la copia tiene lo stato dell'attesa, come le bozze a ogni passo
+        auto g = guardia_r({ a }, 8);
+        g.accetta_generato(APRE);
+        size_t p = 0;
+        while (!g.in_attesa()) {
+            g.accetta_generato(a[p++]);
+        }
+        assert(g.accetta_generato(a[p++]) == common_anticopia::NIENTE);
+        assert(g.accetta_generato(a[p++]) == common_anticopia::NIENTE);
+        common_anticopia salvata = g;
+        for (size_t i = 0; i < 3; i++) { // bozza sbagliata: l'attesa avanza, ma si ripristina
+            g.accetta_generato(b[i]);
+            assert(g.in_attesa());
+        }
+        g = salvata;
+        assert(g.in_attesa());
+        auto riferimento = salvata;
+        assert(g.accetta_generato(NL) == riferimento.accetta_generato(NL));
+        assert(forzato(g) == forzato(riferimento));
+        assert(g.accetta_generato(FRASE[0]) == riferimento.accetta_generato(FRASE[0]));
+        assert(forzato(g) == forzato(riferimento));
+    }
+    printf("riga: ok\n");
+}
+
 // dentro common_sampler: la chiusura passa davvero dal campionatore del ragionamento, anche senza tetto e senza strumenti
 static void prova_campionatore(const char * vocab_file) {
     llama_backend_init();
@@ -320,6 +456,99 @@ static void prova_campionatore(const char * vocab_file) {
     }
     llama_model_free(model);
     printf("campionatore: ok\n");
+}
+
+// con LLAMA_Z6_ANTICOPIA_RIGA attivo (modalità «riga» di main): il campionatore salva e ripristina durante l'attesa,
+// come fa con le bozze a ogni passo; il testo di copia è solo ASCII, così la guardia scatta esattamente a 256 token
+static void prova_campionatore_riga(const char * vocab_file) {
+    llama_backend_init();
+    auto mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    llama_model * model = llama_model_load_from_file(vocab_file, mparams);
+    assert(model);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    common_params_sampling sp;
+    sp.no_perf                 = true;
+    sp.reasoning_budget_tokens = -1;
+    // tag distinti dal fine riga sintetico: con il tag di fine «\n» il token di fine riga chiuderebbe il ragionamento
+    sp.reasoning_budget_start  = common_tokenize(vocab, "INIZIO ", false, true);
+    sp.reasoning_budget_end    = { common_tokenize(vocab, " FINE", false, true) };
+    sp.reasoning_budget_forced = common_tokenize(vocab, "\nbasta", false, true);
+    sp.anticopia = 4;
+
+    std::string lungo;
+    for (int i = 0; i < 400; i++) {
+        lungo += "passo " + std::to_string(i * 7919 % 1000) + " va verificato; ";
+    }
+    const llama_tokens ragionamento = common_tokenize(vocab, lungo, false, true);
+    assert(ragionamento.size() > 1000);
+    const llama_tokens frase = common_tokenize(vocab, common_anticopia_get_params().messaggio, false, true);
+    const llama_tokens nl = common_tokenize(vocab, "\n", false, true);
+    assert(nl.size() == 1);
+    assert(common_anticopia_get_params().riga == 4);
+    assert(common_anticopia_get_params().deviazioni == 1);
+
+    auto apri = [&](common_sampler * s, bool generato) {
+        for (auto t : sp.reasoning_budget_start) {
+            common_sampler_accept(s, t, generato);
+        }
+    };
+
+    size_t atteso = 0;
+    for (const bool con_bozze : { false, true }) {
+        common_sampler * s = common_sampler_init(model, sp);
+        assert(s);
+        apri(s, false);
+        for (auto t : ragionamento) {
+            common_sampler_accept(s, t, false);
+        }
+        for (auto t : sp.reasoning_budget_end[0]) {
+            common_sampler_accept(s, t, false);
+        }
+        apri(s, true);
+
+        // 256 token di copia, il fine riga (fa partire la frase dopo l'attesa), la frase, altri token di copia:
+        // la seconda copia piena chiude il ragionamento, perché la deviazione è già stata usata
+        size_t n_chiuso = 0;
+        size_t p = 0;
+        size_t nella_frase = 0;
+        for (size_t n = 0; n < 2000 && !n_chiuso; n++) {
+            llama_token t;
+            if (n < 256) {
+                t = ragionamento[p++];
+            } else if (n == 256) {
+                t = nl[0];
+            } else if (nella_frase < frase.size()) {
+                t = frase[nella_frase++];
+            } else {
+                t = ragionamento[p++];
+            }
+            if (con_bozze) {
+                // il server clona e ripristina a ogni passo con le bozze: la bozza sbagliata non deve cambiare niente
+                common_sampler * salvata = common_sampler_clone(s);
+                common_sampler_accept(s, ragionamento[1500], true);
+                common_sampler_copy(salvata, s);
+                common_sampler_free(salvata);
+            }
+            common_sampler_accept(s, t, true);
+            common_sampler * c = common_sampler_clone(s);
+            if (!common_sampler_reasoning_budget_force(c)) {
+                n_chiuso = n + 1;
+            }
+            common_sampler_free(c);
+        }
+        assert(n_chiuso > 0);
+        assert(n_chiuso >= 513 + frase.size() && n_chiuso <= 513 + frase.size() + 8);
+        if (!atteso) {
+            atteso = n_chiuso;
+        } else {
+            assert(n_chiuso == atteso); // le bozze non cambiano la decisione
+        }
+        common_sampler_free(s);
+    }
+    llama_model_free(model);
+    printf("campionatore riga: ok\n");
 }
 
 static std::string parole(size_t n, uint32_t seme) {
@@ -630,18 +859,30 @@ static void prova_comprimi() {
 }
 
 int main(int argc, char ** argv) {
+    // il secondo argomento «riga» attiva LLAMA_Z6_ANTICOPIA_RIGA prima della prima lettura dei parametri e sostituisce
+    // il prova_campionatore standard con prova_campionatore_riga
+    const bool modalita_riga = argc > 2 && std::string(argv[2]) == "riga";
 #ifdef _WIN32
     _putenv_s("LLAMA_Z6_ANTICOPIA_FINESTRA", "256");
+    if (modalita_riga) {
+        _putenv_s("LLAMA_Z6_ANTICOPIA_RIGA", "4");
+    }
 #else
     setenv("LLAMA_Z6_ANTICOPIA_FINESTRA", "256", 1);
+    if (modalita_riga) {
+        setenv("LLAMA_Z6_ANTICOPIA_RIGA", "4", 1);
+    }
 #endif
     prova_guardia();
     prova_deviazione();
+    prova_riga();
     prova_sfronda();
     prova_sfronda_min_resto();
     prova_comprimi();
     prova_scelta_veloce();
-    if (argc > 1) {
+    if (argc > 1 && modalita_riga) {
+        prova_campionatore_riga(argv[1]);
+    } else if (argc > 1) {
         prova_campionatore(argv[1]);
     }
     return 0;

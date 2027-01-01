@@ -53,6 +53,7 @@ const common_anticopia_params & common_anticopia_get_params() {
         p.quota      = (float) leggi_env("LLAMA_Z6_ANTICOPIA_QUOTA",      p.quota,      0.0, 1.0,  false);
         p.min_resto  = (int)   leggi_env("LLAMA_Z6_ANTICOPIA_RESTO",      p.min_resto,  0,   1000, true);
         p.ripetute   = (int)   leggi_env("LLAMA_Z6_ANTICOPIA_RIPETUTE",   p.ripetute,   1,   1000, true);
+        p.riga       = (int)   leggi_env("LLAMA_Z6_ANTICOPIA_RIGA",      p.riga,       0,   1000, true);
         if (const char * m = getenv("LLAMA_Z6_ANTICOPIA_MESSAGGIO"); m && *m) {
             p.messaggio = m;
         }
@@ -66,8 +67,8 @@ const common_anticopia_params & common_anticopia_get_params() {
             throw std::invalid_argument("LLAMA_Z6_ANTICOPIA: valore non valido, si sommano 1, 4, 8 e 16");
         }
         if (p.modo) {
-            LOG_INF("anticopia: LLAMA_Z6_ANTICOPIA=%d (chiude %d, devia %d, sfronda %d, comprime %d), finestra %d token, soglia %.2f, deviazioni %d, quota %.2f, min_resto %d, ripetute %d\n",
-                    p.modo, p.modo & 1, p.devia(), p.sfronda(), p.comprime(), p.finestra, p.soglia, p.deviazioni, p.quota, p.min_resto, p.ripetute);
+            LOG_INF("anticopia: LLAMA_Z6_ANTICOPIA=%d (chiude %d, devia %d, sfronda %d, comprime %d), finestra %d token, soglia %.2f, deviazioni %d, quota %.2f, min_resto %d, ripetute %d, riga %d\n",
+                    p.modo, p.modo & 1, p.devia(), p.sfronda(), p.comprime(), p.finestra, p.soglia, p.deviazioni, p.quota, p.min_resto, p.ripetute, p.riga);
         }
         return p;
     }();
@@ -94,9 +95,23 @@ common_anticopia::common_anticopia(
         const common_anticopia_params   & params,
         const llama_tokens              & inizio,
         const std::vector<llama_tokens> & fini,
-        const llama_tokens              & messaggio) :
+        const llama_tokens              & messaggio,
+        const llama_tokens              & fine_riga,
+        const llama_tokens              & fence) :
         vocab(vocab), soglia(params.soglia), deviazioni(params.devia() ? params.deviazioni : 0), inizio(inizio), messaggio(messaggio),
-        n_coda(std::max(GRAMMO, inizio.size())), finestra(params.finestra, 0) {
+        riga(params.riga), n_coda(std::max(GRAMMO, inizio.size())), finestra(params.finestra, 0) {
+    this->fine_riga = fine_riga;
+    this->fence     = fence;
+    if (riga > 0 && vocab != nullptr) {
+        // i token fatti a mano hanno la precedenza; altrimenti li ricava dal vocabolario
+        if (this->fine_riga.empty()) {
+            this->fine_riga = common_tokenize(vocab, "\n", false, true);
+        }
+        if (this->fence.empty()) {
+            this->fence = common_tokenize(vocab, "```", false, true);
+        }
+    }
+    n_coda = std::max({ n_coda, this->fine_riga.size(), this->fence.size() });
     for (const auto & f : fini) {
         if (!f.empty()) {
             this->fini.push_back(f);
@@ -110,6 +125,7 @@ void common_anticopia::azzera() {
     noti   = std::make_shared<std::unordered_set<uint64_t>>();
     dentro = false;
     genera = false;
+    blocco_aperto = false;
     coda.clear();
     blocco.clear();
     apri();
@@ -118,9 +134,27 @@ void common_anticopia::azzera() {
 void common_anticopia::apri() {
     n                = 0;
     n_deviazioni     = 0;
-    pos_messaggio    = messaggio.size();
+    attesa           = false;
+    n_attesa         = 0;
+    forzati.clear();
+    pos_forzati      = 0;
     chiusura_chiesta = false;
     svuota_finestra();
+}
+
+// la deviazione è decisa: prepara la sequenza da forzare. Se il blocco di codice è aperto lo chiude prima, terminando la
+// riga se non è già finita; poi viene la frase.
+void common_anticopia::avvia_frase() {
+    svuota_finestra();
+    forzati.clear();
+    if (blocco_aperto && !fence.empty()) {
+        if (!finisce_con(fine_riga)) {
+            forzati.insert(forzati.end(), fine_riga.begin(), fine_riga.end());
+        }
+        forzati.insert(forzati.end(), fence.begin(), fence.end());
+    }
+    forzati.insert(forzati.end(), messaggio.begin(), messaggio.end());
+    pos_forzati = 0;
 }
 
 void common_anticopia::svuota_finestra() {
@@ -143,6 +177,7 @@ void common_anticopia::accetta_prompt(llama_token token) {
         if (finisce_con(inizio)) {
             dentro = true;
             blocco.clear();
+            blocco_aperto = false;
         }
         return;
     }
@@ -158,6 +193,9 @@ void common_anticopia::accetta_prompt(llama_token token) {
             dentro = false;
             return;
         }
+    }
+    if (!fence.empty() && finisce_con(fence)) {
+        blocco_aperto = !blocco_aperto;
     }
 }
 
@@ -178,6 +216,7 @@ common_anticopia::esito common_anticopia::accetta_generato(llama_token token) {
         if (finisce_con(inizio)) {
             dentro = true;
             apri();
+            blocco_aperto = false;
         }
         return NIENTE;
     }
@@ -185,16 +224,34 @@ common_anticopia::esito common_anticopia::accetta_generato(llama_token token) {
     for (const auto & f : fini) {
         if (finisce_con(f)) {
             dentro = false;
-            pos_messaggio = messaggio.size();
+            attesa = false;
+            forzati.clear();
+            pos_forzati = 0;
             return NIENTE;
         }
     }
 
+    if (!fence.empty() && finisce_con(fence)) {
+        blocco_aperto = !blocco_aperto;
+    }
+
     n++;
 
-    if (pos_messaggio < messaggio.size()) {
-        // la frase non conta come copia; un token diverso da quello forzato vuol dire che qualcun altro comanda: si lascia perdere
-        pos_messaggio = token == messaggio[pos_messaggio] ? pos_messaggio + 1 : messaggio.size();
+    if (attesa) {
+        // la frase aspetta la fine della riga, al massimo `riga` token: intanto il testo continua senza essere misurato
+        n_attesa++;
+        if (finisce_con(fine_riga) || n_attesa >= riga) {
+            attesa = false;
+            n_deviazioni++;
+            avvia_frase();
+            return DEVIA;
+        }
+        return NIENTE;
+    }
+
+    if (pos_forzati < forzati.size()) {
+        // la sequenza forzata non conta come copia; un token diverso da quello forzato vuol dire che qualcun altro comanda: si lascia perdere
+        pos_forzati = token == forzati[pos_forzati] ? pos_forzati + 1 : forzati.size();
         return NIENTE;
     }
 
@@ -219,8 +276,14 @@ common_anticopia::esito common_anticopia::accetta_generato(llama_token token) {
         return NIENTE;
     }
     if (n_deviazioni < deviazioni && !messaggio.empty()) {
+        if (riga > 0 && !fine_riga.empty()) {
+            attesa   = true; // la frase aspetta la fine della riga, al massimo `riga` token
+            n_attesa = 0;
+            return NIENTE;
+        }
         n_deviazioni++;
-        pos_messaggio = 0;
+        forzati = messaggio;
+        pos_forzati = 0;
         svuota_finestra();
         return DEVIA;
     }
@@ -228,11 +291,11 @@ common_anticopia::esito common_anticopia::accetta_generato(llama_token token) {
 }
 
 void common_anticopia::applica(llama_token_data_array * cur_p) const {
-    if (pos_messaggio >= messaggio.size()) {
+    if (pos_forzati >= forzati.size()) {
         return;
     }
     for (size_t i = 0; i < cur_p->size; i++) {
-        if (cur_p->data[i].id != messaggio[pos_messaggio]) {
+        if (cur_p->data[i].id != forzati[pos_forzati]) {
             cur_p->data[i].logit = -INFINITY;
         }
     }

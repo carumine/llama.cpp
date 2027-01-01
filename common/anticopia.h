@@ -23,6 +23,8 @@ struct common_chat_msg;
 // Misurato su Mistral 5 Nano: la cura è sfronda (la storia senza doppioni non si ricopia più), la guardia è una rete di
 // sicurezza. La finestra è larga apposta: molti turni cominciano riscrivendo i requisiti, 300-550 token, e il ragionamento
 // nuovo viene dopo; una finestra di 128 o 256 lo taglierebbe.
+// Con LLAMA_Z6_ANTICOPIA_RIGA > 0 la frase della deviazione non taglia la riga di mezzo: aspetta la fine della riga e, se il
+// blocco di codice è aperto, lo chiude prima.
 struct common_anticopia_params {
     int   modo       = 0;    // LLAMA_Z6_ANTICOPIA, o il campo «anticopia» della richiesta
     int   finestra   = 512;  // LLAMA_Z6_ANTICOPIA_FINESTRA: ultimi token del ragionamento in corso su cui si misura la copia
@@ -37,6 +39,8 @@ struct common_anticopia_params {
         "[This same call was made {n} times in a row and this was the result every time.]";
     std::string chiusura =   // LLAMA_Z6_ANTICOPIA_CHIUSURA: la frase prima di chiudere, se la richiesta non ha già la sua
         "\n\nI already worked through this in an earlier turn, so I stop repeating it and act on the latest results.\n";
+    int   riga = 0;          // LLAMA_Z6_ANTICOPIA_RIGA: la frase della deviazione aspetta la fine della riga, al massimo
+                             // `riga` token; se il blocco di codice (```) è aperto lo chiude prima. 0 = come adesso
 
     bool guardia() const { return modo & (1 | 4); }
     bool devia()   const { return modo & 4; }
@@ -62,22 +66,25 @@ struct common_anticopia {
             const common_anticopia_params   & params,
             const llama_tokens              & inizio, // sequenza che apre il ragionamento
             const std::vector<llama_tokens> & fini,   // sequenze che lo chiudono
-            const llama_tokens              & messaggio);
+            const llama_tokens              & messaggio,
+            const llama_tokens              & fine_riga = llama_tokens{}, // fine riga; vuota = la ricava da vocab se c'è
+            const llama_tokens              & fence      = llama_tokens{}); // blocco di codice (```); vuota = da vocab
 
     void azzera();
 
     void accetta_prompt(llama_token token);
 
-    // DEVIA: da qui applica() forza la frase, poi il ragionamento continua. CHIUDI: tocca a chi chiama, e resta finché non si
-    // chiama chiusa()
+    // DEVIA: da qui applica() forza la frase, poi il ragionamento continua; con riga > 0 la frase aspetta prima la fine
+    // della riga. CHIUDI: tocca a chi chiama, e resta finché non si chiama chiusa()
     esito accetta_generato(llama_token token);
 
     void chiusa() { chiusura_chiesta = true; }
 
-    // mentre si devia lascia possibile solo il prossimo token della frase
+    // mentre si forza la deviazione lascia possibile solo il prossimo token forzato
     void applica(llama_token_data_array * cur_p) const;
 
-    bool devia_ora() const { return pos_messaggio < messaggio.size(); } // applica() cambia i candidati
+    bool devia_ora() const { return pos_forzati < forzati.size(); } // applica() cambia i candidati
+    bool in_attesa() const { return attesa; } // la frase aspetta la fine della riga (riga > 0)
 
     size_t n_blocco()  const { return n; }           // token del ragionamento in corso
     float  copertura() const { return finestra.empty() ? 0.0f : (float) n_coperti / finestra.size(); }
@@ -88,6 +95,7 @@ private:
     bool finisce_con(const llama_tokens & seq) const;
     void apri();
     void svuota_finestra();
+    void avvia_frase(); // prepara la sequenza da forzare: chiude il blocco di codice se è aperto, poi mette la frase
 
     const llama_vocab *       vocab;
     float                     soglia;
@@ -95,6 +103,9 @@ private:
     llama_tokens              inizio;
     std::vector<llama_tokens> fini;
     llama_tokens              messaggio;
+    int                       riga = 0;  // token massimi di attesa per la fine della riga, 0 = niente attesa
+    llama_tokens              fine_riga; // sequenza di fine riga
+    llama_tokens              fence;     // sequenza di apertura/chiusura del blocco di codice
     size_t                    n_coda; // token da ricordare per riconoscere tag e grammi
 
     std::shared_ptr<std::unordered_set<uint64_t>> noti; // impronte dei grammi nei ragionamenti passati
@@ -102,11 +113,15 @@ private:
     bool         dentro           = false;
     bool         genera           = false;
     bool         chiusura_chiesta = false;
+    bool         blocco_aperto    = false; // dentro un blocco di codice (```) nel ragionamento in corso
     llama_tokens coda;   // ultimi token visti
     llama_tokens blocco; // ragionamento del prompt che si sta leggendo
 
     int                  n_deviazioni = 0; // fatte nel ragionamento in corso
-    size_t               pos_messaggio = 0; // prossimo token della frase; messaggio.size() = non si sta deviando
+    bool                 attesa       = false; // la frase della deviazione aspetta la fine della riga
+    int                  n_attesa     = 0; // token generati mentre aspetta
+    llama_tokens         forzati;      // sequenza che applica() forza: chiusura del blocco se serve, poi la frase
+    size_t               pos_forzati  = 0; // prossimo token di forzati; forzati.size() = non si sta forzando nulla
     size_t               n         = 0; // token generati nel ragionamento in corso
     size_t               n_utili   = 0; // di questi, quelli dall'ultima deviazione
     size_t               n_coperti = 0;
