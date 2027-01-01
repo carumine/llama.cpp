@@ -94,6 +94,7 @@ private:
 
     bool finisce_con(const llama_tokens & seq) const;
     void apri();
+    void segui_riga(llama_token token); // aggiorna a_capo e blocco_aperto
     void svuota_finestra();
     void avvia_frase(); // prepara la sequenza da forzare: chiude il blocco di codice se è aperto, poi mette la frase
 
@@ -114,6 +115,8 @@ private:
     bool         genera           = false;
     bool         chiusura_chiesta = false;
     bool         blocco_aperto    = false; // dentro un blocco di codice (```) nel ragionamento in corso
+    bool         a_capo           = false; // la riga in corso è vuota
+    int          apici            = 0;     // ` di fila alla fine del testo
     llama_tokens coda;   // ultimi token visti
     llama_tokens blocco; // ragionamento del prompt che si sta leggendo
 

@@ -148,7 +148,7 @@ void common_anticopia::avvia_frase() {
     svuota_finestra();
     forzati.clear();
     if (blocco_aperto && !fence.empty()) {
-        if (!finisce_con(fine_riga)) {
+        if (!a_capo) {
             forzati.insert(forzati.end(), fine_riga.begin(), fine_riga.end());
         }
         forzati.insert(forzati.end(), fence.begin(), fence.end());
@@ -178,6 +178,8 @@ void common_anticopia::accetta_prompt(llama_token token) {
             dentro = true;
             blocco.clear();
             blocco_aperto = false;
+            a_capo        = false;
+            apici         = 0;
         }
         return;
     }
@@ -194,8 +196,31 @@ void common_anticopia::accetta_prompt(llama_token token) {
             return;
         }
     }
-    if (!fence.empty() && finisce_con(fence)) {
-        blocco_aperto = !blocco_aperto;
+}
+
+// a capo e ``` si cercano nel testo: nel vocabolario stanno spesso attaccati ad altro («;\n», «{\n», «```\n»)
+void common_anticopia::segui_riga(llama_token token) {
+    if (riga <= 0) {
+        return;
+    }
+    if (vocab == nullptr) { // token fatti a mano
+        a_capo = finisce_con(fine_riga);
+        if (!fence.empty() && finisce_con(fence)) {
+            blocco_aperto = !blocco_aperto;
+        }
+        return;
+    }
+    const std::string pezzo = common_token_to_piece(vocab, token, true);
+    for (const char c : pezzo) {
+        apici = c == '`' ? apici + 1 : 0;
+        if (apici == 3) {
+            blocco_aperto = !blocco_aperto;
+        }
+    }
+    if (const size_t p = pezzo.rfind('\n'); p != std::string::npos) {
+        a_capo = pezzo.find_first_not_of(" \t", p + 1) == std::string::npos;
+    } else {
+        a_capo = a_capo && pezzo.find_first_not_of(" \t") == std::string::npos; // l'inizio della riga, solo spazi
     }
 }
 
@@ -217,6 +242,8 @@ common_anticopia::esito common_anticopia::accetta_generato(llama_token token) {
             dentro = true;
             apri();
             blocco_aperto = false;
+            a_capo        = false;
+            apici         = 0;
         }
         return NIENTE;
     }
@@ -231,16 +258,14 @@ common_anticopia::esito common_anticopia::accetta_generato(llama_token token) {
         }
     }
 
-    if (!fence.empty() && finisce_con(fence)) {
-        blocco_aperto = !blocco_aperto;
-    }
+    segui_riga(token);
 
     n++;
 
     if (attesa) {
         // la frase aspetta la fine della riga, al massimo `riga` token: intanto il testo continua senza essere misurato
         n_attesa++;
-        if (finisce_con(fine_riga) || n_attesa >= riga) {
+        if (a_capo || n_attesa >= riga) {
             attesa = false;
             n_deviazioni++;
             avvia_frase();

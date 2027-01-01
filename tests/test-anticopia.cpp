@@ -460,6 +460,87 @@ static void prova_campionatore(const char * vocab_file) {
 
 // con LLAMA_Z6_ANTICOPIA_RIGA attivo (modalità «riga» di main): il campionatore salva e ripristina durante l'attesa,
 // come fa con le bozze a ogni passo; il testo di copia è solo ASCII, così la guardia scatta esattamente a 256 token
+// nei vocabolari veri l'a capo e ``` stanno attaccati ad altro: «;\n», «{\n», «```\n»
+static void prova_riga_vocabolario(const char * vocab_file) {
+    llama_backend_init();
+    auto mparams = llama_model_default_params();
+    mparams.vocab_only = true;
+    llama_model * model = llama_model_load_from_file(vocab_file, mparams);
+    assert(model);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    common_anticopia_params par;
+    par.modo       = 4;
+    par.finestra   = 64;
+    par.deviazioni = 1;
+    par.riga       = 40;
+    const auto inizio = common_tokenize(vocab, "INIZIO ", false, true);
+    const auto fine   = common_tokenize(vocab, " FINE", false, true);
+    const auto frase  = common_tokenize(vocab, "\n\nAspetta.", false, true);
+
+    std::string copia;
+    for (int i = 0; i < 60; i++) {
+        copia += "passo " + std::to_string(i * 7919 % 1000) + " va verificato, ";
+    }
+
+    int attaccati = 0;
+    for (const bool codice : { false, true }) {
+        common_anticopia g(vocab, par, inizio, { fine }, frase);
+        const std::string testo = (codice ? "```cpp\n" : "") + copia + "x = 1;\n" + copia;
+        const auto token = common_tokenize(vocab, testo, false, true);
+        for (const auto & s : { inizio, token, fine }) {
+            for (auto t : s) { g.accetta_prompt(t); }
+        }
+        for (auto t : inizio) { g.accetta_generato(t); }
+        std::string scritto;
+        bool deviato = false;
+        for (auto t : token) {
+            const bool attesa = g.in_attesa();
+            scritto += common_token_to_piece(vocab, t, true);
+            if (g.accetta_generato(t) == common_anticopia::DEVIA) {
+                assert(attesa);
+                deviato = true;
+                break;
+            }
+        }
+        assert(deviato);
+        // finestra piena dopo 64 token: la riga lunga non finisce entro 40, la frase parte lo stesso e chiude il codice
+        assert(g.devia_ora());
+        std::string forzato;
+        while (g.devia_ora()) {
+            std::vector<llama_token_data> dati;
+            for (llama_token t = 0; t < llama_vocab_n_tokens(vocab); t++) { dati.push_back({ t, 0.0f, 0.0f }); }
+            llama_token_data_array cur = { dati.data(), dati.size(), -1, false };
+            g.applica(&cur);
+            llama_token scelto = LLAMA_TOKEN_NULL;
+            for (const auto & d : dati) { if (d.logit == 0.0f) { assert(scelto == LLAMA_TOKEN_NULL); scelto = d.id; } }
+            forzato += common_token_to_piece(vocab, scelto, true);
+            g.accetta_generato(scelto);
+        }
+        assert(forzato == (codice ? "\n```\n\nAspetta." : "\n\nAspetta."));
+    }
+
+    // la riga finisce entro il limite, con l'a capo attaccato al punto e virgola
+    for (const char * fine_riga : { ";\n", " {\n", ".\n\n" }) {
+        common_anticopia g(vocab, par, inizio, { fine }, frase);
+        const auto token = common_tokenize(vocab, copia, false, true);
+        for (const auto & s : { inizio, token, fine }) {
+            for (auto t : s) { g.accetta_prompt(t); }
+        }
+        for (auto t : inizio) { g.accetta_generato(t); }
+        size_t i = 0;
+        while (!g.in_attesa()) { assert(i < token.size()); assert(g.accetta_generato(token[i++]) == common_anticopia::NIENTE); }
+        const auto resto = common_tokenize(vocab, std::string("int a = 1") + fine_riga, false, true);
+        attaccati += resto.back() != common_tokenize(vocab, "\n", false, true).back();
+        for (size_t k = 0; k < resto.size(); k++) {
+            const auto e = g.accetta_generato(resto[k]);
+            assert(e == (k + 1 == resto.size() ? common_anticopia::DEVIA : common_anticopia::NIENTE));
+        }
+    }
+    llama_model_free(model);
+    printf("riga col vocabolario: ok, a capo attaccato in %d casi su 3\n", attaccati);
+}
+
 static void prova_campionatore_riga(const char * vocab_file) {
     llama_backend_init();
     auto mparams = llama_model_default_params();
@@ -881,6 +962,7 @@ int main(int argc, char ** argv) {
     prova_comprimi();
     prova_scelta_veloce();
     if (argc > 1 && modalita_riga) {
+        prova_riga_vocabolario(argv[1]);
         prova_campionatore_riga(argv[1]);
     } else if (argc > 1) {
         prova_campionatore(argv[1]);
