@@ -34,6 +34,9 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
 
     // output carries the final state. state s is 4D [S_v, S_v, H_v, n_seqs].
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
+    if (z6_gdn_packed) {
+        result->op_params[3] = 1; // Z6 (L98): packed Householder layout
+    }
     ggml_tensor * output = ggml_view_4d(ctx0, result,
             S_v, H_v, n_tokens, n_seqs,
             ggml_row_size(result->type, S_v),
@@ -271,6 +274,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
+    if (z6_gdn_packed) {
+        result->op_params[3] = 1; // Z6 (L98): packed Householder layout
+    }
 
     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_tokens, n_seqs,
             ggml_row_size(result->type, S_v),

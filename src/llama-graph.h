@@ -1200,6 +1200,7 @@ struct llm_graph_context {
     const llama_moe_cache        * moe_cache;
     const llama_z6_peer          * z6_peer; // Z6 (L38)
     const llama_z6_draft         * z6_draft; // Z6 (L49)
+    bool z6_gdn_packed = false; // Z6 (L98): packed Householder updates and 64 value columns
 
     const llama_hadamard * hdmd;
 
