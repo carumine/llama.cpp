@@ -3018,9 +3018,12 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
-    {
+    for (const bool tokenized : { false, true }) {
         // Ministral-3-14B-Reasoning-2512
         auto tst = peg_tester("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja", detailed_debug);
+        if (tokenized) {
+            tst.specials({ "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]" });
+        }
 
         tst.test("Hello, world!\nWhat's up?").expect(message_assist).expect_reconstruction().run();
 
@@ -9782,6 +9785,90 @@ static void test_chat_session() {
 }
 
 // Qwen4 writes "<think>" + reasoning + "</think>" + content with no separators
+// The model can write the names of its own tokens: as text they must not end the reasoning or start a call.
+// Between two \x01 the text has no special tokens.
+static void test_ministral_named_tokens() {
+    LOG_DBG("%s\n", __func__);
+    auto tmpls = read_templates("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja");
+
+    common_peg_tokens specials;
+    llama_token next_id = FAKE_TEXT_TOKEN + 1;
+    for (const char * piece : { "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]" }) {
+        specials.ids.emplace(piece, next_id);
+        specials.tokens.emplace(next_id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+        next_id++;
+    }
+    common_chat_templates_set_specials(tmpls.get(), specials);
+
+    auto check = [&](const std::string & marked, const std::string & reasoning, const std::string & content, const std::string & tool_args) {
+        std::vector<fake_token> tokens;
+        bool   plain = false;
+        size_t pos   = 0;
+        while (pos <= marked.size()) {
+            const size_t end = std::min(marked.find('\x01', pos), marked.size());
+            for (auto & token : fake_tokenize(plain ? common_peg_tokens() : specials, marked.substr(pos, end - pos))) {
+                tokens.push_back(std::move(token));
+            }
+            plain = !plain;
+            pos   = end + 1;
+        }
+
+        common_chat_templates_inputs inputs;
+        inputs.messages         = { message_user };
+        inputs.tools            = { special_function_tool };
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+        inputs.enable_thinking  = true;
+
+        common_chat_session_params params;
+        params.tokenize = [&](const std::string & text) { return fake_input(fake_tokenize(specials, text)); };
+
+        for (const bool stream : { false, true }) {
+            common_chat_session session(tmpls.get(), nullptr, inputs, params);
+            common_chat_msg msg;
+            if (stream) {
+                std::string streamed_reasoning;
+                std::string streamed_content;
+                common_chat_msg prev;
+                for (size_t i = 0; i < tokens.size(); ++i) {
+                    const auto chunk = fake_input({ tokens[i] });
+                    msg = i + 1 < tokens.size() ? session.feed(chunk) : session.finish(chunk);
+                    for (const auto & diff : common_chat_msg_diff::compute_diffs(prev, msg)) {
+                        streamed_reasoning += diff.reasoning_content_delta;
+                        streamed_content   += diff.content_delta;
+                    }
+                    prev = msg;
+                }
+                assert_equals(reasoning, streamed_reasoning);
+                assert_equals(content,   streamed_content);
+            } else {
+                msg = session.finish(fake_input(tokens));
+            }
+            assert_equals(reasoning, msg.reasoning_content);
+            assert_equals(content,   msg.content);
+            assert_equals(tool_args.empty() ? (size_t) 0 : (size_t) 1, msg.tool_calls.size());
+            if (!tool_args.empty()) {
+                assert_equals(std::string("special_function"), msg.tool_calls[0].name);
+                assert_equals(tool_args, msg.tool_calls[0].arguments);
+            }
+        }
+    };
+
+    const std::string call = R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1})";
+
+    // in the middle of a sentence of the reasoning
+    check("[THINK]It ends with \x01`[/THINK]`, `[TOOL_CALLS]`\x01 or [ARGS].[/THINK]Done.",
+        "It ends with `[/THINK]`, `[TOOL_CALLS]` or [ARGS].", "Done.", "");
+    // in a piece of code, before a true call that closes the reasoning
+    check("[THINK]Code:\n```\n\x01p.until(\"[TOOL_CALLS]\")\x01\n```\nNow I read it." + call,
+        "Code:\n```\np.until(\"[TOOL_CALLS]\")\n```\nNow I read it.", "", R"({"arg1": 1})");
+    // at the end of the reasoning
+    check("[THINK]The last one is \x01[/THINK]\x01[/THINK]" + call, "The last one is [/THINK]", "", R"({"arg1": 1})");
+    // in the content, alone and before a true call
+    check("[THINK]Ok[/THINK]The call starts with \x01[TOOL_CALLS]\x01 and ends there.", "Ok",
+        "The call starts with [TOOL_CALLS] and ends there.", "");
+    check("[THINK]Ok[/THINK]See \x01[TOOL_CALLS]\x01:" + call, "Ok", "See [TOOL_CALLS]:", R"({"arg1": 1})");
+}
+
 static void test_qwen4_chat_session() {
     LOG_DBG("%s\n", __func__);
     auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
@@ -10182,6 +10269,7 @@ int main(int argc, char ** argv) {
         test_reasoning_effort_caps();
         test_prompt_parts();
         test_chat_session();
+        test_ministral_named_tokens();
         test_qwen4_chat_session();
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();

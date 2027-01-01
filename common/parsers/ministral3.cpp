@@ -76,10 +76,14 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         data.prompt.append(data.generation_prompt);
     }
 
-    data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+    data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
+        // the model can write the names of its own tokens in the text: only the tokens end the reasoning and start a call
+        auto think_end       = p.token("[/THINK]");
+        auto tool_call_start = p.token("[TOOL_CALLS]");
+
         auto generation_prompt = p.eps();
         auto reasoning =
-            extract_reasoning ? p.optional("[THINK]" + p.reasoning(p.until_one_of({"[/THINK]", "[TOOL_CALLS]"}))  + p.choice({p.literal("[/THINK]"), p.peek(p.literal("[TOOL_CALLS]"))})) : p.eps();
+            extract_reasoning ? p.optional(p.token("[THINK]") + p.reasoning(p.until(think_end | tool_call_start)) + (think_end | p.peek(tool_call_start))) : p.eps();
 
         // Response format parser
         if (has_response_format) {
@@ -99,15 +103,15 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
                 const auto   schema   = common_chat_tool_parameters(function);
 
                 tool_choice |=
-                    p.rule("tool-" + std::to_string(tool_index), p.tool_open(p.tool_name(p.literal(name)) + "[ARGS]") +
+                    p.rule("tool-" + std::to_string(tool_index), p.tool_open(p.tool_name(p.literal(name)) + p.token("[ARGS]")) +
                                                p.tool_args(p.schema(p.json(), "tool-" + std::to_string(tool_index) + "-schema", schema)));
             });
 
             auto min_calls  = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? 1 : 0;
             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
-            auto tool_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, min_calls, max_calls));
+            auto tool_calls = p.trigger_rule("tool-call", p.repeat(tool_call_start + tool_choice, min_calls, max_calls));
 
-            return generation_prompt + (reasoning << p.content(p.until("[TOOL_CALLS]")) << tool_calls);
+            return generation_prompt + (reasoning << p.content(p.until(tool_call_start)) << tool_calls);
         }
 
         // Content only parser
