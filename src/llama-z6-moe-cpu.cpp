@@ -829,7 +829,23 @@ void barrier(llama_z6_moe_cpu & st, int nth) {
 
 } // namespace
 
+// Z6: LLAMA_Z6_LETTURA_TEMPI=1 writes the mean times of the steps of the large ubatches, every 280 calls
+namespace {
+struct z6_reading_times {
+    double  sum[6] = {};
+    int     n      = 0;
+    int64_t pairs  = 0, hot = 0;
+};
+}
+static bool z6_reading_times_on() {
+    static const bool on = getenv("LLAMA_Z6_LETTURA_TEMPI") != nullptr;
+    return on;
+}
+
 void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args & a, int ith, int nth) {
+    const bool timed = ith == 0 && a.n_tokens >= 1000 && z6_reading_times_on();
+    int64_t    tm[6] = {};
+    if (timed) { tm[0] = ggml_time_us(); }
     const int nb_in = a.n_embd/QK;
     const int nb_ff = a.n_ff/QK;
     const bool reading = st.peer != nullptr && st.peer->hot_reading(a.up_tensor);
@@ -921,6 +937,7 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
             st.hot_active = st.peer->hot_launch(a.up_tensor, (const float *) a.x, a.nb_x, st.hot_pairs.data(), st.hot_jobs.data(),
                 a.n_tokens, (int) st.hot_pairs.size(), (int) st.hot_jobs.size()/3, st.clamp, st.hot_call);
         }
+        if (timed) { tm[1] = ggml_time_us(); }
     }
     {
         const int n_threads = nth > 1 ? nth - 1 : 1;
@@ -1002,10 +1019,13 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
             rows<NG>(down, r, a.n_ff, packed.p, y, task.n, *sc.p, r + QK < a.n_embd ? down + (size_t) (r + QK)*nb_ff*BS : next_up);
         }
     }
+    if (timed) { tm[2] = ggml_time_us(); }
     if (ith == 0 && st.hot_active) {
         st.peer->hot_wait(st.hot_call);
     }
+    if (timed) { tm[3] = ggml_time_us(); }
     barrier(st, nth);
+    if (timed) { tm[4] = ggml_time_us(); }
 
     // the sum does not depend on which thread computed each expert, nor on their order
     const float * hot_y = st.hot_active ? st.peer->hot_result(st.hot_call) : nullptr;
@@ -1028,6 +1048,58 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
         }
     }
     barrier(st, nth);
+    if (timed) {
+        static z6_reading_times r;
+        static int64_t last_end = 0;
+        tm[5] = ggml_time_us();
+        for (int i = 0; i < 5; ++i) { r.sum[i] += (tm[i + 1] - tm[i])*1e-3; }
+        r.sum[5] += last_end != 0 && tm[0] - last_end < 1000000 ? (tm[0] - last_end)*1e-3 : 0.0;
+        last_end  = tm[5];
+        r.pairs += (int64_t) a.n_tokens*a.n_used;
+        r.hot   += st.hot_active ? (int64_t) st.hot_pairs.size() : 0;
+        {
+            // share of the pairs of the experts that are here now, of the most used ones of the last blocks, and of the next block by the last ones
+            static std::map<const void *, std::vector<int64_t>> cur, old;
+            static std::map<const void *, int> n_hot;
+            static double share[4][3] = {};
+            static int    n_share = 0;
+            auto & c = cur[a.up_tensor];
+            c.resize(a.n_expert);
+            for (int e = 0; e < a.n_expert; ++e) { c[e] += st.begin[e + 1] - st.begin[e]; }
+            int h = 0;
+            for (int e = 0; st.hot_active && e < a.n_expert; ++e) { h += st.hot_slot[e] >= 0; }
+            n_hot[a.up_tensor] = h;
+            if (r.n + 1 == 280) {
+                const int sizes[3] = { 75, 120, 200 };
+                for (auto & [k, v] : cur) {
+                    int64_t tot = 0;
+                    for (int64_t x : v) { tot += x; }
+                    for (int s = 0; s < 3; ++s) {
+                        auto top = [&](const std::vector<int64_t> & by) {
+                            std::vector<int> ix(by.size());
+                            for (size_t i = 0; i < ix.size(); ++i) { ix[i] = (int) i; }
+                            std::sort(ix.begin(), ix.end(), [&](int x, int y) { return by[x] > by[y]; });
+                            int64_t sum = 0;
+                            for (int i = 0; i < sizes[s]; ++i) { sum += v[ix[i]]; }
+                            return (double) sum/tot;
+                        };
+                        share[0][s] += top(v);
+                        if (old.count(k)) { share[1][s] += top(old[k]); }
+                    }
+                    n_share++;
+                }
+                fprintf(stderr, "z6 quote: migliori 75/120/200 di queste letture %.3f %.3f %.3f; scelti dalle letture prima %.3f %.3f %.3f; livelli %d\n",
+                    share[0][0]/n_share, share[0][1]/n_share, share[0][2]/n_share, share[1][0]/n_share, share[1][1]/n_share, share[1][2]/n_share, n_share);
+                memset(share, 0, sizeof(share)); n_share = 0;
+                old.swap(cur); cur.clear();
+            }
+        }
+        if (++r.n == 280) {
+            fprintf(stderr, "z6 lettura: lista e lancio %.2f, CPU %.2f, attesa scheda %.2f, attesa thread %.2f, somma %.2f, fra un livello e l'altro %.2f ms; coppie %.0f, calde %.0f\n",
+                r.sum[0]/r.n, r.sum[1]/r.n, r.sum[2]/r.n, r.sum[3]/r.n, r.sum[4]/r.n, r.sum[5]/r.n, (double) r.pairs/r.n, (double) r.hot/r.n);
+            r = {};
+        }
+    }
     if (ith == 0 && compute_lock.owns_lock()) {
         compute_lock.unlock();
     }
