@@ -19,6 +19,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <climits>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -190,9 +191,10 @@ constexpr int NG = 2;        // registers of rows computed at a time: each value
 constexpr int NC = 12;       // blocks of a row decoded at a time: 12 KiB of values, in L1
 constexpr int NT = 6;        // tokens of a pass of the kernel, at most: four registers for each one
 constexpr int MAX_TASK = 64; // tokens of a task
-// Z6 (L96): sparse down pays only for the shortest tasks; larger NUMA tasks stay fused
+// Z6 (L96): sparse down pays only for the shortest tasks. All the tasks are split between the nodes: the largest ones,
+// if they were left for the end as whole tasks, would keep a few threads busy while the others wait
 constexpr int READ_SPARSE_MAX = 3;
-constexpr int READ_NUMA_MAX = 32;
+constexpr int READ_NUMA_MAX = MAX_TASK;
 
 // activations quantized in blocks of 32 as Q8_0 (absolute maximum/127): values, -12*sum of the values and scale of each block
 struct acts {
@@ -863,7 +865,7 @@ void barrier(llama_z6_moe_cpu & st, int nth) {
 
 } // namespace
 
-// Z6: LLAMA_Z6_LETTURA_TEMPI=1 writes the mean times of the steps of the large ubatches, every 280 calls
+// Z6: LLAMA_Z6_LETTURA_TEMPI=1 writes the mean times of the steps of the ubatches from 1000 tokens (a larger value is the minimum), every 280 calls
 namespace {
 struct z6_reading_times {
     double  sum[6] = {};
@@ -871,9 +873,12 @@ struct z6_reading_times {
     int64_t pairs  = 0, hot = 0;
 };
 }
-static bool z6_reading_times_on() {
-    static const bool on = getenv("LLAMA_Z6_LETTURA_TEMPI") != nullptr;
-    return on;
+static int z6_reading_times_min() {
+    static const int n = [] {
+        const char * env = getenv("LLAMA_Z6_LETTURA_TEMPI");
+        return env == nullptr ? INT_MAX : atoi(env) > 1 ? atoi(env) : 1000;
+    }();
+    return n;
 }
 
 // Z6 (L96): two-phase reading and active-neuron down for the shortest tasks
@@ -888,7 +893,7 @@ static bool z6_reading_sparse_on() {
 static void thread_stay(const llama_z6_moe_cpu & st, int ith, int node, int i, int n);
 
 void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args & a, int ith, int nth) {
-    const bool timed = ith == 0 && a.n_tokens >= 1000 && z6_reading_times_on();
+    const bool timed = ith == 0 && a.n_tokens >= z6_reading_times_min();
     int64_t    tm[6] = {};
     int64_t    launch_begin = 0, launch_end = 0;
     if (timed) { tm[0] = ggml_time_us(); }
