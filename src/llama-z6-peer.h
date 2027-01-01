@@ -42,6 +42,20 @@ public:
     // nullptr without the variable, or if no layer can be divided
     static std::unique_ptr<llama_z6_peer> init(const llama_model & model, const std::vector<ggml_backend_t> & backends, llama_moe_cache * cache);
 
+    // Z6 (L101): a hot layer without the rest of the peer, for tests and for initializing reading only
+    struct hot_reading_layer {
+        const ggml_tensor * up = nullptr;
+        const ggml_tensor * down = nullptr;
+        std::vector<int32_t> experts;
+        ggml_backend_t owner = nullptr;
+        ggml_backend_t helper = nullptr;
+        int32_t il = 0;
+        int32_t n_used = 1;
+        float limit = 0.0f;
+    };
+    static std::unique_ptr<llama_z6_peer> init_hot_reading(const std::vector<hot_reading_layer> & layers);
+    static bool hot_adapt_on();
+
     // true with part 16
     static bool keeps_experts();
 
@@ -68,6 +82,11 @@ public:
     void hot_cancel(hot_call & call) const;
     void hot_wait(hot_call & call) const;
     const float * hot_result(const hot_call & call) const;
+
+    // Z6 (L101): decayed counts of large blocks and adaptive expert swaps between blocks
+    void hot_count(const ggml_tensor * up, const int32_t * begin, int n_expert) const;
+    void hot_reading_left(int32_t n_tokens) const;
+    void hot_restore_small() const;
 
     ~llama_z6_peer();
 

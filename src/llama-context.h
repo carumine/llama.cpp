@@ -62,6 +62,9 @@ struct llama_context {
 
     void synchronize();
 
+    // Z6 (L101): adapt hot experts between prompt blocks
+    void z6_reading_left(int32_t n_tokens);
+
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 

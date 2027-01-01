@@ -52,6 +52,7 @@ companion variables described in the source.
 | `LLAMA_Z6_CACHE_QUOTE` | empty (tensor split or free-memory split) | Comma-separated positive cache budget shares, one per model device. |
 | `LLAMA_Z6_CALDI_COPPIE` | `0,3,7,11,15,19,23,27` | Rows copied for one, two, ... tokens with hot experts. |
 | `LLAMA_Z6_CALDI_LETTURA` | off | Compute hot experts of large batches on the helper device while the CPU computes the others; exact `1`. |
+| `LLAMA_Z6_CALDI_ADATTA` | off | Adapt hot experts between large prompt blocks; requires `LLAMA_Z6_CALDI_LETTURA=1`; exact `1`. |
 | `LLAMA_Z6_CANDIDATI` | 0 (off) | With a divided head, send only candidates that can enter top-k; nonzero. Value 2 also enables comparison tests in sampling. |
 | `LLAMA_Z6_CATENA` | 0 | Draft chaining level, clamped to 0–2: one draft graph, and at level 2 the target can start before the host knows the tokens. |
 | `LLAMA_Z6_CKPT_IMMAGINE` | off | Keep a checkpoint after an image so the next turn does not encode it again; nonzero. |

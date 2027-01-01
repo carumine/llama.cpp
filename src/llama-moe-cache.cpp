@@ -4011,6 +4011,22 @@ bool llama_moe_cache::z6_set_rows(const llama_model & model, int32_t il, const s
     return true;
 }
 
+bool llama_moe_cache::z6_update_rows(int32_t il, const std::vector<int32_t> & slots) {
+    auto & im = *pimpl;
+    if (il < 0 || il >= (int32_t) im.layers.size() || im.layers[il].experts.empty() ||
+            (int64_t) slots.size() != im.layers[il].experts[0]->ne[2] || im.z6_slots.size() <= (size_t) il ||
+            im.z6_slots[il].size() != slots.size()) {
+        return false;
+    }
+    std::copy(slots.begin(), slots.end(), im.z6_slots[il].begin());
+    for (auto & part : im.hp.parts) {
+        if (part != nullptr && part->z6_slots != nullptr && part->z6.il == il) {
+            part->z6_slots = im.z6_slots[il].data();
+        }
+    }
+    return true;
+}
+
 llama_moe_cache::z6_call llama_moe_cache::z6_get_call(int32_t il, int64_t n_tokens) const {
     const auto & part = *pimpl->hp.parts[(pimpl->layers.size() + il)*impl::max_in_graph + n_tokens - 1];
     return { const_cast<int32_t *>(part.z6.ids), const_cast<float *>(part.z6.x), part.z6.y, part.z6.n_used };

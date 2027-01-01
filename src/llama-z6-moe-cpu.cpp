@@ -902,6 +902,9 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
         for (int e = 0; e < a.n_expert; ++e) {
             st.begin[e + 1] += st.begin[e];
         }
+        if (reading && a.n_tokens >= 32) {
+            st.peer->hot_count(a.up_tensor, st.begin.data(), a.n_expert);
+        }
         st.list.resize((size_t) a.n_tokens*a.n_used);
         std::vector<int32_t> pos(st.begin.begin(), st.begin.end() - 1);
         for (int it = 0; it < a.n_tokens; ++it) {

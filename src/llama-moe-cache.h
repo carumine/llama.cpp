@@ -98,6 +98,9 @@ public:
     // llama_z6_peer::get_rows. slots: [n_expert], >= 0 for these experts. False if the CPU does not compute the experts of the layer with z6_build_all
     bool z6_set_rows(const llama_model & model, int32_t il, const std::vector<int32_t> & slots, int64_t n_tokens);
 
+    // Z6 (L101): update the slot map in place, without moving the host parts or their pointers
+    bool z6_update_rows(int32_t il, const std::vector<int32_t> & slots);
+
     // the host memory of such a call of layer il: the selected experts [n_used, n_tokens], the input [n_embd, n_tokens] and the result
     // [n_embd, n_used, n_tokens], where the device and the CPU leave their rows
     struct z6_call {

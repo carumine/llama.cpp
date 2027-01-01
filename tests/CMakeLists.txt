@@ -400,6 +400,10 @@ llama_build_and_test(test-z6-caldi.cpp LINK ggml)
 # Hot batch graph with shared work and mapped host memory
 llama_build_and_test(test-z6-hot-graph.cpp LINK ggml)
 
+# Adaptive hot experts through the full reading path
+llama_build_and_test(test-z6-adatta.cpp LINK llama)
+target_include_directories(test-z6-adatta PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 

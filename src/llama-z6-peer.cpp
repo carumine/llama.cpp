@@ -1,5 +1,6 @@
 #include "llama-z6-peer.h"
 
+#include "llama-ext.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -82,6 +84,15 @@ static void z6_peer_reading_warn(const char * what) {
     if (!warned.exchange(true, std::memory_order_relaxed)) {
         LLAMA_LOG_WARN("llama_z6_peer: LLAMA_Z6_CALDI_LETTURA: %s; the CPU computes all the experts\n", what);
     }
+}
+
+// Z6 (L101): adaptive experts also need the reading helper
+static bool z6_peer_adapt_on() {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_Z6_CALDI_ADATTA");
+        return z6_peer_reading_on() && env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return on;
 }
 
 // This is the host layout of ggml_internal_hot_batch_call. Keep it identical to the CUDA declaration.
@@ -201,8 +212,9 @@ struct llama_z6_peer::impl {
     // ffn:  get x, multiply by its rows of up, put them, get those of the owner, multiply by its rows of down, put y
     // hot:  the rows of the experts of the helper in a call of the owner (Z6, L47)
     struct task {
-        int32_t             il  = -1;
-        bool                ffn = false;
+        int32_t             il     = -1;
+        int32_t             n_used = 0;
+        bool                ffn    = false;
         bool                hot = false;
         bool                keys = false;  // of the recurrent attention
         // Z6 (L74)
@@ -230,6 +242,9 @@ struct llama_z6_peer::impl {
         ggml_context_ptr ctx;
         ggml_backend_buffer_ptr buf;
         ggml_backend_buffer_ptr host;
+        ggml_backend_buffer_ptr adapt_host;
+        uint8_t * adapt_base = nullptr;
+        size_t adapt_size = 0;
         ggml_tensor * scratch = nullptr;
         ggml_tensor * out      = nullptr;
         float         * x      = nullptr;
@@ -241,6 +256,8 @@ struct llama_z6_peer::impl {
         std::mutex      mutex;
     };
 
+    struct pair;
+
     struct reading_layer {
         reading_device * device  = nullptr;
         ggml_backend_t   backend = nullptr;
@@ -248,10 +265,18 @@ struct llama_z6_peer::impl {
         ggml_cgraph    * graph  = nullptr;
         z6_hot_batch_call call = {};
         const int32_t  * slots  = nullptr;
+        pair * p = nullptr;
+        task * t = nullptr;
+        std::vector<int32_t> original_experts;
+        std::vector<double> counts;
+        int32_t n_blocks = 0;
+        int32_t n_since_swap = 0;
+        bool adapted = false;
     };
 
     std::map<ggml_backend_dev_t, std::unique_ptr<reading_device>> reading_devices;
     std::map<const ggml_tensor *, std::unique_ptr<reading_layer>> reading_layers;
+    std::mutex adapt_mutex;
 
     // the layers of a device (owner) whose matmuls are divided with another one (helper)
     struct pair {
@@ -853,7 +878,7 @@ struct llama_z6_peer::impl {
                 if (!t.hot) {
                     continue;
                 }
-                const int64_t n_used = p.model->hparams.n_expert_used(t.il);
+                const int64_t n_used = t.n_used > 0 ? t.n_used : p.model->hparams.n_expert_used(t.il);
                 if (n_used <= 0 || n_used > std::numeric_limits<int32_t>::max()/2048 || t.experts.empty() || t.copy[0] == nullptr || t.copy[1] == nullptr) {
                     z6_peer_reading_warn("a hot layer has no usable expert list");
                     continue;
@@ -914,6 +939,17 @@ struct llama_z6_peer::impl {
             dev->pairs = (int32_t *) (base + pairs_off);
             dev->jobs  = (int32_t *) (base + jobs_off);
             dev->y     = (float *) (base + y_off);
+            if (z6_peer_adapt_on()) {
+                constexpr size_t adapt_bytes = 64u*1024u*1024u;
+                dev->adapt_host.reset(ggml_backend_buft_alloc_buffer(buft_host, adapt_bytes));
+                if (dev->adapt_host != nullptr) {
+                    dev->adapt_base = (uint8_t *) ggml_backend_buffer_get_base(dev->adapt_host.get());
+                    dev->adapt_size = ggml_backend_buffer_get_size(dev->adapt_host.get());
+                }
+                if (dev->adapt_base == nullptr) {
+                    LLAMA_LOG_WARN("llama_z6_peer: LLAMA_Z6_CALDI_ADATTA: no registered pass-through memory on %s\n", ggml_backend_name(backend));
+                }
+            }
             reading_devices.emplace(device, std::move(dev));
         }
 
@@ -930,6 +966,10 @@ struct llama_z6_peer::impl {
             layer->device  = dev;
             layer->backend = s.p->helper;
             layer->slots   = s.t->slot_of.data();
+            layer->p       = s.p;
+            layer->t       = s.t;
+            layer->original_experts = s.t->experts;
+            layer->counts.assign(s.t->w[0]->ne[2], 0.0);
             layer->ctx = init_ctx(4, 4);
             if (!layer->ctx) {
                 z6_peer_reading_warn("cannot create the graph context");
@@ -962,6 +1002,309 @@ struct llama_z6_peer::impl {
                 continue;
             }
             reading_layers.emplace(s.t->w[0], std::move(layer));
+        }
+    }
+
+    // Z6 (L101): all backends are idle before an adaptive swap
+    void synchronize_backends() {
+        std::vector<ggml_backend_t> done;
+        for (auto & p : pairs) {
+            for (ggml_backend_t backend : { p.owner, p.helper }) {
+                if (backend != nullptr && std::find(done.begin(), done.end(), backend) == done.end()) {
+                    ggml_backend_synchronize(backend);
+                    done.push_back(backend);
+                }
+            }
+        }
+    }
+
+    struct parallel_args {
+        std::function<void(int, int)> fn;
+    };
+    static void parallel_crew(void * arg, int ith, int nth) {
+        static_cast<parallel_args *>(arg)->fn(ith, nth);
+    }
+    static void run_parallel(const std::function<void(int, int)> & fn, int n) {
+        if (llama_z6_crew_on()) {
+            parallel_args args{fn};
+            if (llama_z6_crew_run(parallel_crew, &args)) {
+                return;
+            }
+        }
+        const int nth = std::max(1, std::min(n, (int) std::thread::hardware_concurrency()));
+        std::vector<std::thread> threads;
+        for (int i = 0; i < nth; ++i) {
+            threads.emplace_back([fn, i, nth] { fn(i, nth); });
+        }
+        for (auto & t : threads) {
+            t.join();
+        }
+    }
+
+    // convert and upload the desired slot list, preserving the addresses of copy and slots
+    bool swap_layer(reading_layer & l, const std::vector<int32_t> & desired, bool preserve, double & quota_after, int & changed, double & milliseconds) {
+        auto & p = *l.p;
+        auto & t = *l.t;
+        auto & dev = *l.device;
+        const size_t n_slots = t.experts.size();
+        const size_t n_expert = t.slot_of.size();
+        if (n_slots == 0 || desired.size() != n_slots || dev.adapt_base == nullptr || p.helper == nullptr ||
+                t.w[0] == nullptr || t.w[1] == nullptr || t.copy[0] == nullptr || t.copy[1] == nullptr || t.slots == nullptr ||
+                t.w[0]->nb[2] != LLAMA_Z6_HOT_SIZE || t.w[1]->nb[2] != LLAMA_Z6_HOT_SIZE) {
+            return false;
+        }
+        std::vector<char> seen(n_expert, 0);
+        for (int32_t e : desired) {
+            if (e < 0 || e >= (int32_t) n_expert || seen[e]) {
+                return false;
+            }
+            seen[e] = 1;
+        }
+
+        std::vector<int32_t> next = desired;
+        std::vector<char> keep(n_slots, 0), used(n_expert, 0);
+        if (preserve) {
+            for (size_t s = 0; s < n_slots; ++s) {
+                const int32_t e = t.experts[s];
+                if (seen[e] && t.slot_of[e] >= 0 && !used[e]) {
+                    next[s] = e;
+                    keep[s] = 1;
+                    used[e] = 1;
+                }
+            }
+            for (size_t s = 0; s < n_slots; ++s) {
+                if (keep[s]) {
+                    continue;
+                }
+                for (int32_t e : desired) {
+                    if (!used[e]) {
+                        next[s] = e;
+                        used[e] = 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        struct job {
+            int32_t slot;
+            int32_t expert;
+        };
+        std::vector<job> jobs;
+        for (size_t s = 0; s < n_slots; ++s) {
+            if (!preserve || next[s] != t.experts[s]) {
+                jobs.push_back({ (int32_t) s, next[s] });
+            }
+        }
+        changed = (int) jobs.size();
+        const int64_t t0 = ggml_time_us();
+        std::vector<char> ok(jobs.size(), 0), job_ok(n_slots, 0), loaded(n_slots, 0);
+        for (size_t s = 0; s < n_slots; ++s) {
+            loaded[s] = keep[s] && t.slot_of[t.experts[s]] >= 0;
+        }
+
+        const size_t slice_bytes = 3*LLAMA_Z6_HOT_SIZE;
+        const size_t max_workers = dev.adapt_size/slice_bytes;
+        if (max_workers == 0) {
+            return false;
+        }
+        const size_t n_workers = std::min({ max_workers, jobs.size(), (size_t) std::max(1u, std::thread::hardware_concurrency()) });
+        for (size_t first = 0; first < jobs.size(); first += n_workers) {
+            const size_t n = std::min(n_workers, jobs.size() - first);
+            auto work = [&](int ith, int nth) {
+                for (size_t k = (size_t) ith; k < n; k += (size_t) nth) {
+                    const job & j = jobs[first + k];
+                    uint8_t * buf  = dev.adapt_base + k*slice_bytes;
+                    uint8_t * src  = buf;
+                    uint8_t * up   = buf + LLAMA_Z6_HOT_SIZE;
+                    uint8_t * down = up + LLAMA_Z6_HOT_SIZE;
+                    llama_z6_moe_cpu_expert(t.w[0], j.expert, src);
+                    bool good = llama_z6_hot_up(src, up);
+                    if (good) {
+                        llama_z6_moe_cpu_expert(t.w[1], j.expert, src);
+                        good = llama_z6_hot_down(src, down);
+                    }
+                    ok[first + k] = good;
+                }
+            };
+            run_parallel(work, (int) n);
+            for (size_t k = 0; k < n; ++k) {
+                const job & j = jobs[first + k];
+                const size_t offset = (size_t) j.slot*LLAMA_Z6_HOT_SIZE;
+                if (ok[first + k]) {
+                    const uint8_t * up   = dev.adapt_base + k*slice_bytes + LLAMA_Z6_HOT_SIZE;
+                    const uint8_t * down = up + LLAMA_Z6_HOT_SIZE;
+                    ggml_backend_tensor_set_async(p.helper, t.copy[0], up, offset, LLAMA_Z6_HOT_SIZE);
+                    ggml_backend_tensor_set_async(p.helper, t.copy[1], down, offset, LLAMA_Z6_HOT_SIZE);
+                } else {
+                    ggml_backend_tensor_memset(t.copy[0], 0, offset, LLAMA_Z6_HOT_SIZE);
+                    ggml_backend_tensor_memset(t.copy[1], 0, offset, LLAMA_Z6_HOT_SIZE);
+                }
+                job_ok[j.slot] = ok[first + k];
+            }
+            // the pass-through buffer is reused only after the uploads complete
+            ggml_backend_synchronize(p.helper);
+            if (p.owner != p.helper) {
+                ggml_backend_synchronize(p.owner);
+            }
+        }
+
+        std::vector<int32_t> next_slot(n_expert, -1);
+        for (size_t s = 0; s < n_slots; ++s) {
+            const bool good = keep[s] ? loaded[s] : job_ok[s];
+            if (good) {
+                next_slot[next[s]] = (int32_t) s;
+            }
+        }
+        std::copy(next_slot.begin(), next_slot.end(), t.slot_of.begin());
+        t.experts = next;
+        ggml_backend_tensor_set(t.slots, t.slot_of.data(), 0, ggml_nbytes(t.slots));
+        if (p.cache != nullptr && !p.cache->z6_update_rows(t.il, t.slot_of)) {
+            GGML_ABORT("LLAMA_Z6_CALDI_ADATTA: cannot update the MoE cache slot map");
+        }
+
+        double total = 0.0, hot = 0.0;
+        for (size_t e = 0; e < n_expert; ++e) {
+            total += l.counts[e];
+            if (next_slot[e] >= 0) {
+                hot += l.counts[e];
+            }
+        }
+        quota_after = total > 0.0 ? hot/total : 0.0;
+        milliseconds = (ggml_time_us() - t0)*1e-3;
+        return true;
+    }
+
+    void hot_count(const ggml_tensor * up, const int32_t * begin, int n_expert) {
+        if (!z6_peer_adapt_on() || begin == nullptr) {
+            return;
+        }
+        const auto it = reading_layers.find(up);
+        if (it == reading_layers.end()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(adapt_mutex);
+        auto & l = *it->second;
+        if (l.counts.size() != (size_t) n_expert) {
+            l.counts.assign(n_expert, 0.0);
+        }
+        for (int e = 0; e < n_expert; ++e) {
+            l.counts[e] = l.counts[e]*0.5 + (begin[e + 1] - begin[e]);
+        }
+        l.n_blocks++;
+        l.n_since_swap++;
+    }
+
+    void hot_reading_left(int32_t n_tokens) {
+        if (!z6_peer_adapt_on() || n_tokens < 12288) {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(adapt_mutex);
+        bool candidate = false;
+        for (auto & [up, l] : reading_layers) {
+            if (l->n_blocks >= 2 && (!l->adapted || l->n_since_swap >= 16)) {
+                candidate = true;
+                break;
+            }
+        }
+        if (!candidate) {
+            return;
+        }
+        synchronize_backends();
+        for (auto & [up, l] : reading_layers) {
+            if (l->n_blocks < 2 || (l->adapted && l->n_since_swap < 16)) {
+                continue;
+            }
+            auto & t = *l->t;
+            const size_t n_expert = t.slot_of.size();
+            if (t.experts.empty() || l->counts.size() != n_expert) {
+                continue;
+            }
+            double total = 0.0, current = 0.0;
+            for (size_t e = 0; e < n_expert; ++e) {
+                total += l->counts[e];
+                if (t.slot_of[e] >= 0) {
+                    current += l->counts[e];
+                }
+            }
+            if (total <= 0.0) {
+                continue;
+            }
+            current /= total;
+            std::vector<int> rank(n_expert);
+            for (size_t e = 0; e < n_expert; ++e) {
+                rank[e] = (int) e;
+            }
+            std::sort(rank.begin(), rank.end(), [&](int a, int b) {
+                return l->counts[a] != l->counts[b] ? l->counts[a] > l->counts[b] : a < b;
+            });
+            std::vector<int32_t> desired;
+            for (size_t i = 0; i < t.experts.size(); ++i) {
+                desired.push_back(rank[i]);
+            }
+            double estimate = 0.0;
+            for (int32_t e : desired) {
+                estimate += l->counts[e];
+            }
+            estimate /= total;
+            const bool do_swap = l->adapted ? estimate - current >= 0.10 : estimate > current + 1e-12;
+            if (!do_swap) {
+                continue;
+            }
+            double after = 0.0, ms = 0.0;
+            int changed = 0;
+            if (!swap_layer(*l, desired, true, after, changed, ms)) {
+                LLAMA_LOG_WARN("llama_z6_peer: LLAMA_Z6_CALDI_ADATTA: cannot swap the experts of layer %d\n", t.il);
+                continue;
+            }
+            l->adapted = true;
+            l->n_since_swap = 0;
+            if (changed > 0) {
+                LLAMA_LOG_INFO("llama_z6_peer: LLAMA_Z6_CALDI_ADATTA: layer %d: %d experts changed, %.2f MiB, %.2f ms, quota %.3f -> %.3f\n",
+                    t.il, changed, (double) changed*2*LLAMA_Z6_HOT_SIZE/1048576.0, ms, current, after);
+            }
+        }
+    }
+
+    void hot_restore_small() {
+        if (!z6_peer_adapt_on()) {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(adapt_mutex);
+        bool any = false;
+        for (auto & [up, l] : reading_layers) {
+            any = any || l->adapted;
+        }
+        if (!any) {
+            return;
+        }
+        synchronize_backends();
+        for (auto & [up, l] : reading_layers) {
+            if (!l->adapted) {
+                continue;
+            }
+            auto & t = *l->t;
+            double before = 0.0, total = 0.0;
+            for (size_t e = 0; e < t.slot_of.size(); ++e) {
+                total += l->counts[e];
+                if (t.slot_of[e] >= 0) {
+                    before += l->counts[e];
+                }
+            }
+            before = total > 0.0 ? before/total : 0.0;
+            double after = 0.0, ms = 0.0;
+            int changed = 0;
+            if (!swap_layer(*l, l->original_experts, false, after, changed, ms)) {
+                GGML_ABORT("LLAMA_Z6_CALDI_ADATTA: cannot restore the original experts before a small batch");
+            }
+            l->adapted = false;
+            l->n_since_swap = 0;
+            l->n_blocks = 0;
+            l->counts.assign(l->counts.size(), 0.0);
+            if (changed > 0) {
+                LLAMA_LOG_INFO("llama_z6_peer: LLAMA_Z6_CALDI_ADATTA: layer %d: restored %d experts, %.2f MiB, %.2f ms, quota %.3f -> %.3f\n",
+                    t.il, changed, (double) changed*2*LLAMA_Z6_HOT_SIZE/1048576.0, ms, before, after);
+            }
         }
     }
 
@@ -1425,6 +1768,75 @@ const float * llama_z6_peer::hot_result(const hot_call & call) const {
     return call.y;
 }
 
+bool llama_z6_peer::hot_adapt_on() {
+    return z6_peer_adapt_on();
+}
+
+void llama_z6_peer::hot_count(const ggml_tensor * up, const int32_t * begin, int n_expert) const {
+    pimpl->hot_count(up, begin, n_expert);
+}
+
+void llama_z6_peer::hot_reading_left(int32_t n_tokens) const {
+    pimpl->hot_reading_left(n_tokens);
+}
+
+void llama_z6_peer::hot_restore_small() const {
+    pimpl->hot_restore_small();
+}
+
+std::unique_ptr<llama_z6_peer> llama_z6_peer::init_hot_reading(const std::vector<hot_reading_layer> & layers) {
+    if (layers.empty()) {
+        return nullptr;
+    }
+    std::unique_ptr<llama_z6_peer> res(new llama_z6_peer());
+    auto & im = *res->pimpl;
+    for (const auto & d : layers) {
+        if (d.up == nullptr || d.down == nullptr || d.owner == nullptr || d.helper == nullptr ||
+                d.up->ne[0] != LLAMA_Z6_HOT_N_EMBD || d.up->ne[1] != LLAMA_Z6_HOT_N_FF ||
+                d.down->ne[0] != LLAMA_Z6_HOT_N_FF || d.down->ne[1] != LLAMA_Z6_HOT_N_EMBD ||
+                d.up->ne[2] != d.down->ne[2] || d.up->nb[2] != LLAMA_Z6_HOT_SIZE || d.down->nb[2] != LLAMA_Z6_HOT_SIZE) {
+            return nullptr;
+        }
+        for (int32_t e : d.experts) {
+            if (e < 0 || e >= d.up->ne[2]) {
+                return nullptr;
+            }
+        }
+        if (d.experts.empty()) {
+            continue;
+        }
+        impl::pair p;
+        p.owner  = d.owner;
+        p.helper = d.helper;
+        p.n_embd = d.up->ne[0];
+        p.limit  = d.limit;
+        impl::task t;
+        t.il     = d.il;
+        t.n_used = d.n_used;
+        t.hot    = true;
+        t.w[0]   = d.up;
+        t.w[1]   = d.down;
+        t.experts = d.experts;
+        p.ctx_helper = impl::init_ctx(3, 0);
+        if (p.ctx_helper == nullptr) {
+            return nullptr;
+        }
+        for (auto & c : t.copy) {
+            c = ggml_new_tensor_2d(p.ctx_helper.get(), GGML_TYPE_I8, LLAMA_Z6_HOT_SIZE, t.experts.size());
+        }
+        t.slots = ggml_new_tensor_1d(p.ctx_helper.get(), GGML_TYPE_I32, d.up->ne[2]);
+        p.buf_helper.reset(ggml_backend_alloc_ctx_tensors(p.ctx_helper.get(), p.helper));
+        if (t.copy[0] == nullptr || t.copy[1] == nullptr || t.slots == nullptr || !p.buf_helper) {
+            return nullptr;
+        }
+        impl::copy_experts(t);
+        p.tasks.push_back(std::move(t));
+        im.pairs.push_back(std::move(p));
+    }
+    im.init_reading();
+    return res;
+}
+
 std::unique_ptr<llama_z6_peer> llama_z6_peer::init(const llama_model & model, const std::vector<ggml_backend_t> & backends, llama_moe_cache * cache) {
     const int parts = z6_peer_parts();
     if (parts <= 0 || model.no_alloc() || model.arch != LLM_ARCH_NEMOCHONK) {
@@ -1539,9 +1951,10 @@ std::unique_ptr<llama_z6_peer> llama_z6_peer::init(const llama_model & model, co
                 if (hot && it != lines.end() && !p.tasks.empty() && is_on(l.ffn_latent_up, p.owner) && llama_z6_moe_cpu_rows_ok(l.ffn_up_exps, l.ffn_down_exps) &&
                         l.ffn_up_exps->ne[0] == LLAMA_Z6_HOT_N_EMBD && l.ffn_up_exps->ne[1] == LLAMA_Z6_HOT_N_FF && l.ffn_down_exps->ne[1] == LLAMA_Z6_HOT_N_EMBD) {
                     impl::task t;
-                    t.il   = il;
-                    t.hot  = true;
-                    t.w[0] = l.ffn_up_exps;
+                    t.il     = il;
+                    t.n_used = model.hparams.n_expert_used(il);
+                    t.hot    = true;
+                    t.w[0]   = l.ffn_up_exps;
                     t.w[1] = l.ffn_down_exps;
                     for (int32_t e : it->second) {
                         if (e >= 0 && e < l.ffn_up_exps->ne[2]) {
@@ -1734,7 +2147,10 @@ ggml_tensor * llama_z6_peer::build_ffn(const llm_graph_context & g, int32_t il, 
 }
 
 const int64_t * llama_z6_peer::get_rows(const llm_graph_context & g, int32_t il) const {
-    if (il < 0 || il >= (int32_t) pimpl->layers.size() || pimpl->layers[il].pair < 0 || pimpl->layers[il].hot < 0 || !pimpl->small(g)) {
+    if (pimpl->small(g)) {
+        hot_restore_small();
+    }
+    if (il < 0 || il >= (int32_t) pimpl->layers.size() || pimpl->layers[il].pair < 0 || pimpl->layers[il].hot < 0) {
         return nullptr;
     }
     return pimpl->pairs[pimpl->layers[il].pair].hot_params.data();

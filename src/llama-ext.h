@@ -232,6 +232,9 @@ LLAMA_API int32_t llama_model_z6_condividi_testa(struct llama_model * dft, const
 // Z6: LLAMA_Z6_TAPPE=1, only for measures: a stage of a step begins. The time from each stage to the next one is printed when the process ends
 LLAMA_API void llama_z6_stage(const char * name);
 
+// Z6 (L101): LLAMA_Z6_CALDI_ADATTA=1: between two prompt blocks, with n_tokens still to read
+LLAMA_API void llama_z6_reading_left(struct llama_context * ctx, int32_t n_tokens);
+
 // Z6 (L50, L51): LLAMA_Z6_CATENA: all the drafts between two batches of the target with one graph of ctx_dft, an MTP context that reads the rows of the
 // target on its device (llama_set_ctx_state_src)
 // true if ctx_dft can draft n tokens in this way

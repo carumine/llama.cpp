@@ -5202,6 +5202,25 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Z6 (L101): adapt between prompt blocks, with the tokens still to read
+        int32_t z6_reading_left = 0;
+        for (auto & slot : slots) {
+            if (slot.task == nullptr || (slot.state != SLOT_STATE_PROCESSING_PROMPT && slot.state != SLOT_STATE_DONE_PROMPT)) {
+                continue;
+            }
+            int32_t in_batch = 0;
+            for (int i = off; i < off + batch.view.size(); ++i) {
+                in_batch += batch.tokens[i].id_slot == slot.id && batch.tokens[i].is_prompt;
+            }
+            if (in_batch > 0) {
+                const int32_t left = (int32_t) slot.task->n_tokens() - (int32_t) slot.prompt.n_tokens() + in_batch;
+                z6_reading_left = std::max(z6_reading_left, left);
+            }
+        }
+        if (z6_reading_left > 0) {
+            llama_z6_reading_left(ctx_tgt, z6_reading_left);
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;

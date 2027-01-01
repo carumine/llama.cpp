@@ -1226,6 +1226,14 @@ void llama_context::synchronize() {
     t_compute_start_us = 0;
 }
 
+void llama_context::z6_reading_left(int32_t n_tokens) {
+    if (z6_peer == nullptr || !llama_z6_peer::hot_adapt_on() || n_tokens < 12288) {
+        return;
+    }
+    synchronize();
+    z6_peer->hot_reading_left(n_tokens);
+}
+
 const llama_model & llama_context::get_model() const {
     return model;
 }
@@ -5441,6 +5449,12 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+void llama_z6_reading_left(llama_context * ctx, int32_t n_tokens) {
+    if (ctx != nullptr) {
+        ctx->z6_reading_left(n_tokens);
+    }
 }
 
 float * llama_get_logits(llama_context * ctx) {
