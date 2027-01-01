@@ -138,6 +138,27 @@ struct llama_z6_moe_cpu {
     std::vector<task>    read_tasks;
 };
 
+// Z6 (L96): the map of a layer belongs to the state of the MoE cache, which computes the small ubatches. The reading has a state of its own
+// and finds the map here. Written while the model loads, the states are never freed
+struct z6_node_maps {
+    std::mutex mutex;
+    std::map<const void *, std::pair<const llama_z6_moe_cpu_map *, int>> all; // for the up matrix of each layer: map, number of nodes
+
+    void add(const void * up, const llama_z6_moe_cpu_map * map, int n_nodes) {
+        std::lock_guard<std::mutex> lock(mutex);
+        all[up] = { map, n_nodes };
+    }
+    std::pair<const llama_z6_moe_cpu_map *, int> get(const void * up) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = all.find(up);
+        return it != all.end() ? it->second : std::pair<const llama_z6_moe_cpu_map *, int>{ nullptr, 1 };
+    }
+};
+static z6_node_maps & node_maps() {
+    static z6_node_maps maps;
+    return maps;
+}
+
 llama_z6_moe_cpu * llama_z6_moe_cpu_get(const void * owner, float clamp, const llama_z6_peer * peer) {
     static std::mutex mutex;
     static std::map<const void *, std::unique_ptr<llama_z6_moe_cpu>> all;
@@ -874,10 +895,10 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
     const int nb_in = a.n_embd/QK;
     const int nb_ff = a.n_ff/QK;
     const bool reading = st.peer != nullptr && a.n_embd == LLAMA_Z6_HOT_N_EMBD && a.n_ff == LLAMA_Z6_HOT_N_FF && st.peer->hot_reading(a.up_tensor);
-    const auto reading_map_it = st.maps.find(a.up);
-    const llama_z6_moe_cpu_map * reading_map = reading_map_it != st.maps.end() ? reading_map_it->second.get() : nullptr;
-    const bool reading_nodes_split = reading_map != nullptr && st.cpus.size() > 1 && nth >= (int) st.cpus.size();
-    const int reading_nodes = reading_nodes_split ? (int) st.cpus.size() : 1;
+    const auto found = z6_reading_sparse_on() ? node_maps().get(a.up) : std::pair<const llama_z6_moe_cpu_map *, int>{ nullptr, 1 };
+    const llama_z6_moe_cpu_map * reading_map = found.first;
+    const bool reading_nodes_split = reading_map != nullptr && found.second > 1 && nth >= found.second;
+    const int reading_nodes = reading_nodes_split ? found.second : 1;
     // Z6 (L96): fused sparse down is for small batches; large batches use the NUMA path
     const bool reading_sparse_down = z6_reading_sparse_on() && reading_map == nullptr && a.by_neuron &&
         a.n_tokens > 0 && a.n_tokens <= MAX_TASK && a.n_used > 0;
@@ -1051,7 +1072,7 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
     const bool reading_two_phase = reading_split && !st.read_tasks.empty();
     if (reading_two_phase) {
         const int node = (int) ((int64_t) ith*reading_nodes/nth);
-        if (reading_nodes_split && !llama_z6_crew_on()) {
+        if (reading_nodes_split && !llama_z6_crew_on() && (int) st.cpus.size() == reading_nodes) {
             const int first = (int) (((int64_t) node*nth + reading_nodes - 1)/reading_nodes);
             const int last  = (int) (((int64_t) (node + 1)*nth + reading_nodes - 1)/reading_nodes);
             thread_stay(st, ith, node, ith - first, last - first);
@@ -2003,6 +2024,7 @@ bool llama_z6_moe_cpu_rows_nodes(llama_z6_moe_cpu & st, const uint8_t * up, size
         }
         map = std::move(res);
         st.cpus = cpus;
+        node_maps().add(up, map.get(), (int) cpus.size());
     }
     return map != nullptr;
 #else
