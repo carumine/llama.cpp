@@ -314,6 +314,7 @@ struct case_def {
     bool bias_zero;
     const char * op_name;
     bool reference;
+    int uneven; // 1: quantities proportional to 1/(position + 10), normalized to n_pairs
 };
 
 static bool run_case(ggml_backend_t backend, ggml_backend_dev_t dev, const case_def & c, int runs) {
@@ -341,9 +342,38 @@ static bool run_case(ggml_backend_t backend, ggml_backend_dev_t dev, const case_
     make_weights(up_data, down_data, c.n_slots, c.seed, c.bias_zero);
     std::vector<int32_t> pairs(c.n_pairs), jobs(3*c.n_jobs);
     uint32_t rng = c.seed + 17;
+    std::vector<int> counts(c.n_jobs);
+    if (c.uneven) {
+        std::vector<double> exact(c.n_jobs);
+        double sum = 0.0;
+        for (int j = 0; j < c.n_jobs; ++j) {
+            exact[j] = 1.0/(j + 10);
+            sum += exact[j];
+        }
+        int assigned = 0;
+        for (int j = 0; j < c.n_jobs; ++j) {
+            exact[j] = c.n_pairs*exact[j]/sum;
+            counts[j] = (int) exact[j];
+            assigned += counts[j];
+        }
+        std::vector<int> order(c.n_jobs);
+        for (int j = 0; j < c.n_jobs; ++j) {
+            order[j] = j;
+        }
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return exact[a] - (int) exact[a] > exact[b] - (int) exact[b];
+        });
+        for (int i = 0; assigned < c.n_pairs; ++i, ++assigned) {
+            ++counts[order[i % c.n_jobs]];
+        }
+    } else {
+        for (int j = 0; j < c.n_jobs; ++j) {
+            counts[j] = c.n_pairs/c.n_jobs + (j < c.n_pairs%c.n_jobs);
+        }
+    }
     int first = 0;
     for (int j = 0; j < c.n_jobs; ++j) {
-        const int count = c.n_pairs/c.n_jobs + (j < c.n_pairs%c.n_jobs);
+        const int count = counts[j];
         jobs[3*j + 0] = j%c.n_slots;
         jobs[3*j + 1] = first;
         jobs[3*j + 2] = count;
@@ -406,8 +436,8 @@ static bool run_case(ggml_backend_t backend, ggml_backend_dev_t dev, const case_
         }
         std::sort(samples.begin(), samples.end());
         const double median = samples[samples.size()/2];
-        std::printf("benchmark pairs=%d tokens=%d jobs=%d median_ms=%.3f runs=%d\n",
-            c.n_pairs, c.n_tokens, c.n_jobs, median, runs);
+        std::printf("benchmark pairs=%d tokens=%d jobs=%d slots=%d uneven=%d median_ms=%.3f runs=%d\n",
+            c.n_pairs, c.n_tokens, c.n_jobs, c.n_slots, c.uneven, median, runs);
         return true;
     }
 
@@ -466,7 +496,7 @@ int main(int argc, char ** argv) {
             const int counts[] = { 1000, 3000, 6200, 12400, 20480 };
             for (int n : counts) {
                 ++runs;
-                const case_def c = { 2048, n, 90, 90, (uint32_t) (1234 + n), 0.0f, false, "ggml_internal_hot_batch", false };
+                const case_def c = { 2048, n, 90, 90, (uint32_t) (1234 + n), 0.0f, false, "ggml_internal_hot_batch", false, 0 };
                 if (!run_case(backend, dev, c, 20)) {
                     ++failures;
                 }
@@ -474,22 +504,38 @@ int main(int argc, char ** argv) {
             const int small_counts[] = { 6200, 12400 };
             for (int n : small_counts) {
                 ++runs;
-                const case_def c = { 1024, n, 90, 90, (uint32_t) (2000 + n), 0.0f, false, "ggml_internal_hot_batch", false };
+                const case_def c = { 1024, n, 90, 90, (uint32_t) (2000 + n), 0.0f, false, "ggml_internal_hot_batch", false, 0 };
                 if (!run_case(backend, dev, c, 20)) {
                     ++failures;
                 }
             }
+            // Z6 (L101): 90 experts with quantities proportional to 1/(position + 10), sum 6200 pairs.
+            const case_def uneven = { 1024, 6200, 90, 90, 3100, 0.0f, false, "ggml_internal_hot_batch", false, 1 };
+            if (!run_case(backend, dev, uneven, 20)) {
+                ++failures;
+            }
+            ++runs;
+            // Z6 (L101): 172 experts with 6200 pairs.
+            const case_def many = { 1024, 6200, 172, 172, 3200, 0.0f, false, "ggml_internal_hot_batch", false, 0 };
+            if (!run_case(backend, dev, many, 20)) {
+                ++failures;
+            }
+            ++runs;
         } else {
             const case_def cases[] = {
-                { 37, 1, 1, 1, 11, 0.0f, false, "ggml_internal_hot_batch", true },
-                { 511, 7, 2, 2, 22, 1.5f, false, "ggml_internal_hot_rows", true },
-                { 1000, 16, 3, 3, 33, 0.0f, true, "ggml_internal_hot_batch", true },
-                { 2048, 16, 4, 4, 44, 0.0f, false, "ggml_internal_hot_batch", true },
-                { 2048, 65, 3, 3, 55, 0.0f, false, "ggml_internal_hot_batch", true },
-                { 2048, 130, 5, 5, 66, 1.5f, false, "ggml_internal_hot_batch", true },
-                { 2048, 1500, 90, 90, 77, 0.0f, false, "ggml_internal_hot_batch", true },
-                { 2048, 4097, 90, 90, 88, 0.0f, false, "ggml_internal_hot_batch", true },
-                { 2048, 8192, 90, 90, 99, 0.0f, false, "ggml_internal_hot_batch", true },
+                { 37, 1, 1, 1, 11, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
+                { 511, 7, 2, 2, 22, 1.5f, false, "ggml_internal_hot_rows", true, 0 },
+                { 1000, 16, 3, 3, 33, 0.0f, true, "ggml_internal_hot_batch", true, 0 },
+                { 2048, 16, 4, 4, 44, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
+                { 2048, 65, 3, 3, 55, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
+                { 2048, 130, 5, 5, 66, 1.5f, false, "ggml_internal_hot_batch", true, 0 },
+                { 2048, 1500, 90, 90, 77, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
+                { 2048, 4097, 90, 90, 88, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
+                { 2048, 8192, 90, 90, 99, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
+                // Z6 (L101): 172 experts and jobs, most of them with no pair.
+                { 2048, 65, 172, 172, 111, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
+                // Z6 (L101): uneven quantities, small, checked against the reference.
+                { 1000, 300, 90, 90, 122, 0.0f, false, "ggml_internal_hot_batch", true, 1 },
             };
             for (const case_def & c : cases) {
                 ++runs;

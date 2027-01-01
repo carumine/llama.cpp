@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 #define HOT_BATCH_PASS_PAIRS  4096
@@ -26,31 +27,19 @@ struct ggml_internal_hot_batch_call {
     float   limit;
 };
 
-__constant__ int8_t hot_batch_lut[16] = {
-    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
-};
-
-static __device__ __forceinline__ uint32_t hot_batch_up_word(const uint8_t * row, const int word) {
-    const uint16_t v = *(const uint16_t *) (row + 2*word);
-    uint32_t res = 0;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int code = (v >> (4*j)) & 0xf;
-        res |= (uint32_t) (uint8_t) hot_batch_lut[code] << (8*j);
-    }
-    return res;
-}
-
-static __device__ __forceinline__ uint32_t hot_batch_down_word(const uint8_t * codes, const int b, const int row, const int word) {
-    uint32_t res = 0;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int col = b*32 + 4*word + j;
-        const uint8_t v = codes[(size_t) col*(HOT_N_EMBD/2) + row/2];
-        const int code = (v >> (4*(row%2))) & 0xf;
-        res |= (uint32_t) (uint8_t) hot_batch_lut[code] << (8*j);
-    }
-    return res;
+// Z6 (L101): 4x4 byte transpose of the registers: out byte c of row j is byte j of a_c.
+// Two prmt steps, no mask needed: every selector nibble is below 8.
+static __device__ __forceinline__ void hot_batch_transpose4(uint32_t & o0, uint32_t & o1, uint32_t & o2, uint32_t & o3,
+        const uint32_t a0, const uint32_t a1, const uint32_t a2, const uint32_t a3) {
+    uint32_t t0, t1, t2, t3;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(t0) : "r"(a0), "r"(a1), "r"(0x00005140u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(t1) : "r"(a2), "r"(a3), "r"(0x00005140u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(t2) : "r"(a0), "r"(a1), "r"(0x00007362u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(t3) : "r"(a2), "r"(a3), "r"(0x00007362u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(o0) : "r"(t0), "r"(t1), "r"(0x00005410u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(o1) : "r"(t0), "r"(t1), "r"(0x00007632u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(o2) : "r"(t2), "r"(t3), "r"(0x00005410u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(o3) : "r"(t2), "r"(t3), "r"(0x00007632u));
 }
 
 struct hot_batch_workspace {
@@ -147,7 +136,7 @@ static __global__ void hot_batch_quantize_x(const float * x, int8_t * x_q, float
 
 struct hot_batch_up_shared {
     float acc[HOT_BATCH_WARPS][8][32];
-    float scale[HOT_BATCH_WARPS][32];
+    uint32_t wsh[HOT_BATCH_WARPS][32][8] __align__(16);
 };
 
 static __device__ __forceinline__ bool hot_batch_job_range(const int32_t * jobs, const int j, const int pass_start,
@@ -181,22 +170,50 @@ static __global__ void __launch_bounds__(32*HOT_BATCH_WARPS, 4) hot_batch_up(con
     for (int first = begin; first < end; first += HOT_BATCH_GROUP_PAIRS) {
         const int n = end - first < HOT_BATCH_GROUP_PAIRS ? end - first : HOT_BATCH_GROUP_PAIRS;
         float acc[2][8][4] = {};
+        const int t = lane/4;
+        const int k = lane%4;
+        // Z6 (L101): the token of each piece is read once per group. The two columns of a piece that this
+        // thread scales are taken from the lanes that hold them; the shuffle runs on all the lanes of the
+        // warp, even where the column is not there (then the scale is 0).
+        int tok[8], tok_lo[8], tok_hi[8];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            tok[c] = c*8 + t < n ? a.pairs[first + c*8 + t] : -1;
+            tok_lo[c] = __shfl_sync(0xffffffff, tok[c], 8*k);
+            tok_hi[c] = __shfl_sync(0xffffffff, tok[c], 8*k + 4);
+        }
 
         for (int b = 0; b < HOT_N_EMBD/32; ++b) {
             ggml_cuda_mma::tile<16, 8, int> aa[2];
-            const int r = lane/4;
-            const int word = lane%4;
+            // Z6 (L101): the 16 bytes of the row are read with one uint4 and decoded 4 codes at a time with
+            // hot_lookup; the values go to shared memory by rows and are loaded with ldmatrix.
+            const uint4 v = *(const uint4 *) (w + b*32*16 + lane*16);
+            const uint32_t cw[4] = { v.x, v.y, v.z, v.w };
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t s  = cw[j];
+                const uint32_t s1 = s >> 16;
+                const uint32_t p0 = hot_lookup(s);
+                const uint32_t q0 = hot_lookup(s ^ 0x8888u);
+                const uint32_t p1 = hot_lookup(s1);
+                const uint32_t q1 = hot_lookup(s1 ^ 0x8888u);
+                sh.wsh[warp][lane][2*j]     = p0 | ((0x80808080u - q0) ^ 0x80808080u);
+                sh.wsh[warp][lane][2*j + 1] = p1 | ((0x80808080u - q1) ^ 0x80808080u);
+            }
+            __syncwarp();
+            ggml_cuda_mma::load_ldmatrix(aa[0], (const int *) &sh.wsh[warp][0][0], 8);
+            ggml_cuda_mma::load_ldmatrix(aa[1], (const int *) &sh.wsh[warp][16][0], 8);
+            // Z6 (L101): the scales of the rows of the fragment are taken once per b, with a shuffle.
+            const int e = w[(HOT_N_EMBD/32)*32*16 + b*32 + lane];
+            const float s = __int_as_float((int) (e << 23));
+            float scl[2][2];
 #pragma unroll
             for (int m = 0; m < 2; ++m) {
-                const uint8_t * row = w + b*32*16 + (m*16 + r)*16;
-                aa[m].x[0] = hot_batch_up_word(row, word);
-                aa[m].x[1] = hot_batch_up_word(row + 8*16, word);
-                aa[m].x[2] = hot_batch_up_word(row, word + 4);
-                aa[m].x[3] = hot_batch_up_word(row + 8*16, word + 4);
+#pragma unroll
+                for (int lr = 0; lr < 2; ++lr) {
+                    scl[m][lr] = __shfl_sync(0xffffffff, s, m*16 + lr*8 + t);
+                }
             }
-            const int e = w[(HOT_N_EMBD/32)*32*16 + b*32 + lane];
-            sh.scale[warp][lane] = __int_as_float((int) (e << 23));
-            __syncwarp();
 
 #pragma unroll
             for (int chunk = 0; chunk < 8; ++chunk) {
@@ -206,11 +223,8 @@ static __global__ void __launch_bounds__(32*HOT_BATCH_WARPS, 4) hot_batch_up(con
                 }
                 ggml_cuda_mma::tile<16, 8, int> cc[2];
                 ggml_cuda_mma::tile<8, 8, int> bb;
-                const int t = lane/4;
-                const int k = lane%4;
-                if (c0 + t < n) {
-                    const int token = a.pairs[first + c0 + t];
-                    const int32_t * src = (const int32_t *) a.x_q + (size_t) token*(HOT_N_EMBD/4) + b*8 + k;
+                if (tok[chunk] >= 0) {
+                    const int32_t * src = (const int32_t *) a.x_q + (size_t) tok[chunk]*(HOT_N_EMBD/4) + b*8 + k;
                     bb.x[0] = src[0];
                     bb.x[1] = src[4];
                 } else {
@@ -219,21 +233,15 @@ static __global__ void __launch_bounds__(32*HOT_BATCH_WARPS, 4) hot_batch_up(con
                 }
                 ggml_cuda_mma::mma(cc[0], aa[0], bb);
                 ggml_cuda_mma::mma(cc[1], aa[1], bb);
+                const float d_lo = tok_lo[chunk] >= 0 ? a.x_d[(size_t) tok_lo[chunk]*(HOT_N_EMBD/32) + b] : 0.0f;
+                const float d_hi = tok_hi[chunk] >= 0 ? a.x_d[(size_t) tok_hi[chunk]*(HOT_N_EMBD/32) + b] : 0.0f;
 #pragma unroll
                 for (int m = 0; m < 2; ++m) {
-#pragma unroll
-                    for (int l = 0; l < 4; ++l) {
-                        const int row = m*16 + cc[m].get_i(l);
-                        const int col = cc[m].get_j(l);
-                        if (c0 + col < n) {
-                            const int token = a.pairs[first + c0 + col];
-                            const float d = a.x_d[token*(HOT_N_EMBD/32) + b];
-                            acc[m][chunk][l] = __fmaf_rn(
-                                __fmul_rn((float) cc[m].x[l], d), sh.scale[warp][row], acc[m][chunk][l]);
-                        }
-                    }
+                    acc[m][chunk][0] = __fmaf_rn(__fmul_rn((float) cc[m].x[0], d_lo), scl[m][0], acc[m][chunk][0]);
+                    acc[m][chunk][1] = __fmaf_rn(__fmul_rn((float) cc[m].x[1], d_hi), scl[m][0], acc[m][chunk][1]);
+                    acc[m][chunk][2] = __fmaf_rn(__fmul_rn((float) cc[m].x[2], d_lo), scl[m][1], acc[m][chunk][2]);
+                    acc[m][chunk][3] = __fmaf_rn(__fmul_rn((float) cc[m].x[3], d_hi), scl[m][1], acc[m][chunk][3]);
                 }
-                __syncwarp();
             }
         }
 
@@ -279,10 +287,10 @@ static __global__ void __launch_bounds__(32*HOT_BATCH_WARPS, 4) hot_batch_up(con
 }
 
 struct hot_batch_down_shared {
-    float scale[HOT_BATCH_WARPS][32];
+    uint32_t wsh[HOT_BATCH_WARPS][32][8] __align__(16);
 };
 
-// Down is dense. Decode the column-major weights directly into MMA fragments.
+// Down is dense. Decode the column-major weights into shared memory by rows and load them with ldmatrix.
 static __global__ void __launch_bounds__(32*HOT_BATCH_WARPS, 4) hot_batch_down(const hot_batch_kernel_args a) {
     __shared__ hot_batch_down_shared sh;
     const int lane  = threadIdx.x;
@@ -302,22 +310,51 @@ static __global__ void __launch_bounds__(32*HOT_BATCH_WARPS, 4) hot_batch_down(c
     for (int first = begin; first < end; first += HOT_BATCH_GROUP_PAIRS) {
         const int n = end - first < HOT_BATCH_GROUP_PAIRS ? end - first : HOT_BATCH_GROUP_PAIRS;
         float acc[2][8][4] = {};
+        const int t = lane/4;
+        const int k = lane%4;
+        const int base = first - a.pass_start;
 
         for (int b = 0; b < HOT_N_FF/32; ++b) {
             ggml_cuda_mma::tile<16, 8, int> aa[2];
-            const int r = lane/4;
-            const int word = lane%4;
+            // Z6 (L101): 4 adjacent columns and 8 rows are read with 4 uint32 (column group lane/4, row
+            // quarter lane%4), decoded 4 codes at a time with hot_lookup, transposed 4x4 bytes in the
+            // registers and written to shared memory by rows, then loaded with ldmatrix.
+            const int g = lane/4;
+            const int q = lane%4;
+            uint32_t cw[4][2];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t s = *(const uint32_t *) (codes + (size_t) (b*32 + 4*g + c)*(HOT_N_EMBD/2) + row0/2 + 4*q);
+                const uint32_t p0 = hot_lookup(s);
+                const uint32_t q0 = hot_lookup(s ^ 0x8888u);
+                const uint32_t p1 = hot_lookup(s >> 16);
+                const uint32_t q1 = hot_lookup((s >> 16) ^ 0x8888u);
+                cw[c][0] = p0 | ((0x80808080u - q0) ^ 0x80808080u); // rows 8q+0..3 at column 4g+c
+                cw[c][1] = p1 | ((0x80808080u - q1) ^ 0x80808080u); // rows 8q+4..7 at column 4g+c
+            }
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                // in place: cw[j][h] becomes the word of row 8q+4h+j, byte c is the code of column 4g+c
+                hot_batch_transpose4(cw[0][h], cw[1][h], cw[2][h], cw[3][h], cw[0][h], cw[1][h], cw[2][h], cw[3][h]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    sh.wsh[warp][8*q + 4*h + j][g] = cw[j][h];
+                }
+            }
+            __syncwarp();
+            ggml_cuda_mma::load_ldmatrix(aa[0], (const int *) &sh.wsh[warp][0][0], 8);
+            ggml_cuda_mma::load_ldmatrix(aa[1], (const int *) &sh.wsh[warp][16][0], 8);
+            // Z6 (L101): the scales of the rows of the fragment are taken once per b, with a shuffle.
+            const int e = exps[b*HOT_N_EMBD + row0 + lane];
+            const float s = __int_as_float((int) (e << 23));
+            float scl[2][2];
 #pragma unroll
             for (int m = 0; m < 2; ++m) {
-                const int row = row0 + m*16 + r;
-                aa[m].x[0] = hot_batch_down_word(codes, b, row, word);
-                aa[m].x[1] = hot_batch_down_word(codes, b, row + 8, word);
-                aa[m].x[2] = hot_batch_down_word(codes, b, row, word + 4);
-                aa[m].x[3] = hot_batch_down_word(codes, b, row + 8, word + 4);
+#pragma unroll
+                for (int lr = 0; lr < 2; ++lr) {
+                    scl[m][lr] = __shfl_sync(0xffffffff, s, m*16 + lr*8 + t);
+                }
             }
-            const int e = exps[b*HOT_N_EMBD + row0 + lane];
-            sh.scale[warp][lane] = __int_as_float((int) (e << 23));
-            __syncwarp();
 
 #pragma unroll
             for (int chunk = 0; chunk < 8; ++chunk) {
@@ -327,11 +364,8 @@ static __global__ void __launch_bounds__(32*HOT_BATCH_WARPS, 4) hot_batch_down(c
                 }
                 ggml_cuda_mma::tile<16, 8, int> cc[2];
                 ggml_cuda_mma::tile<8, 8, int> bb;
-                const int t = lane/4;
-                const int k = lane%4;
                 if (c0 + t < n) {
-                    const int local = first - a.pass_start + c0 + t;
-                    const int32_t * src = (const int32_t *) a.h_q + (size_t) local*(HOT_N_FF/4) + b*8 + k;
+                    const int32_t * src = (const int32_t *) a.h_q + (size_t) (base + c0 + t)*(HOT_N_FF/4) + b*8 + k;
                     bb.x[0] = src[0];
                     bb.x[1] = src[4];
                 } else {
@@ -340,21 +374,17 @@ static __global__ void __launch_bounds__(32*HOT_BATCH_WARPS, 4) hot_batch_down(c
                 }
                 ggml_cuda_mma::mma(cc[0], aa[0], bb);
                 ggml_cuda_mma::mma(cc[1], aa[1], bb);
+                // Z6 (L101): the two scales of the piece are read once; where the column is not there the
+                // scale is 0 and the fma below leaves the accumulator unchanged.
+                const float d_lo = c0 + 2*k < n ? a.h_d[(size_t) (base + c0 + 2*k)*(HOT_N_FF/32) + b] : 0.0f;
+                const float d_hi = c0 + 2*k + 1 < n ? a.h_d[(size_t) (base + c0 + 2*k + 1)*(HOT_N_FF/32) + b] : 0.0f;
 #pragma unroll
                 for (int m = 0; m < 2; ++m) {
-#pragma unroll
-                    for (int l = 0; l < 4; ++l) {
-                        const int row = m*16 + cc[m].get_i(l);
-                        const int col = cc[m].get_j(l);
-                        if (c0 + col < n) {
-                            const int local = first - a.pass_start + c0 + col;
-                            const float d = a.h_d[local*(HOT_N_FF/32) + b];
-                            acc[m][chunk][l] = __fmaf_rn(
-                                __fmul_rn((float) cc[m].x[l], d), sh.scale[warp][row], acc[m][chunk][l]);
-                        }
-                    }
+                    acc[m][chunk][0] = __fmaf_rn(__fmul_rn((float) cc[m].x[0], d_lo), scl[m][0], acc[m][chunk][0]);
+                    acc[m][chunk][1] = __fmaf_rn(__fmul_rn((float) cc[m].x[1], d_hi), scl[m][0], acc[m][chunk][1]);
+                    acc[m][chunk][2] = __fmaf_rn(__fmul_rn((float) cc[m].x[2], d_lo), scl[m][1], acc[m][chunk][2]);
+                    acc[m][chunk][3] = __fmaf_rn(__fmul_rn((float) cc[m].x[3], d_hi), scl[m][1], acc[m][chunk][3]);
                 }
-                __syncwarp();
             }
         }
 #pragma unroll
@@ -369,13 +399,12 @@ static __global__ void __launch_bounds__(32*HOT_BATCH_WARPS, 4) hot_batch_down(c
                     const int row = m*16 + ggml_cuda_mma::tile<16, 8, int>::get_i(l);
                     const int col = ggml_cuda_mma::tile<16, 8, int>::get_j(l);
                     if (chunk*8 + col < n) {
-                        const int local = first - a.pass_start + chunk*8 + col;
+                        const int local = base + chunk*8 + col;
                         a.out[(size_t) local*HOT_N_EMBD + row0 + row] = acc[m][chunk][l];
                     }
                 }
             }
         }
-        __syncwarp();
     }
 }
 
@@ -407,6 +436,22 @@ static void hot_batch_launch_serial(const ggml_internal_hot_batch_call & call, c
     }
 }
 
+// Z6 (L101): the copy stream and the events are kept per device and reused between calls, instead of
+// being created and destroyed at every call.
+struct hot_batch_device_objects {
+    std::mutex mutex;
+    cudaStream_t copy_stream = nullptr;
+    std::vector<cudaEvent_t> computed, copied;
+};
+
+static hot_batch_device_objects hot_batch_objects_per_device[64];
+
+static hot_batch_device_objects & hot_batch_objects() {
+    int dev = 0;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    return hot_batch_objects_per_device[dev < 64 ? dev : 63];
+}
+
 static void hot_batch_launch(const ggml_internal_hot_batch_call & call, const hot_batch_workspace & w,
         const uint8_t * up, const uint8_t * down, cudaStream_t stream) {
     CUDA_CHECK(cudaMemcpyAsync(w.pairs, call.pairs, (size_t) call.n_pairs*sizeof(int32_t), cudaMemcpyDefault, stream));
@@ -420,13 +465,21 @@ static void hot_batch_launch(const ggml_internal_hot_batch_call & call, const ho
     }
 
     const int n_pass = (call.n_pairs + HOT_BATCH_PASS_PAIRS - 1)/HOT_BATCH_PASS_PAIRS;
-    cudaStream_t copy_stream = nullptr;
-    CUDA_CHECK(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
-    std::vector<cudaEvent_t> computed(n_pass, nullptr), copied(n_pass, nullptr);
-    for (int p = 0; p < n_pass; ++p) {
-        CUDA_CHECK(cudaEventCreateWithFlags(&computed[p], cudaEventDisableTiming));
-        CUDA_CHECK(cudaEventCreateWithFlags(&copied[p], cudaEventDisableTiming));
+    hot_batch_device_objects & objects = hot_batch_objects();
+    std::lock_guard<std::mutex> lock(objects.mutex);
+    if (objects.copy_stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&objects.copy_stream, cudaStreamNonBlocking));
     }
+    while ((int) objects.computed.size() < n_pass) {
+        cudaEvent_t computed = nullptr, copied = nullptr;
+        CUDA_CHECK(cudaEventCreateWithFlags(&computed, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming));
+        objects.computed.push_back(computed);
+        objects.copied.push_back(copied);
+    }
+    cudaStream_t copy_stream = objects.copy_stream;
+    cudaEvent_t * computed = objects.computed.data();
+    cudaEvent_t * copied   = objects.copied.data();
 
     hot_batch_quantize_x<<<call.n_tokens, 256, 0, stream>>>(call.x, w.x_q, w.x_d);
     hot_batch_kernel_args a = {};
@@ -458,9 +511,4 @@ static void hot_batch_launch(const ggml_internal_hot_batch_call & call, const ho
         CUDA_CHECK(cudaEventRecord(copied[p], copy_stream));
     }
     CUDA_CHECK(cudaStreamWaitEvent(stream, copied[n_pass - 1], 0));
-    for (int p = 0; p < n_pass; ++p) {
-        CUDA_CHECK(cudaEventDestroy(computed[p]));
-        CUDA_CHECK(cudaEventDestroy(copied[p]));
-    }
-    CUDA_CHECK(cudaStreamDestroy(copy_stream));
 }
