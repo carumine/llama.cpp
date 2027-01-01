@@ -2655,7 +2655,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
         ggml_tensor * args[] = { cur, ids, weights, up_exps, down_exps };
         ggml_tensor * moe_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1, args, 5, llama_z6_moe_cpu_op, llama_z6_crew_on() ? 1 : GGML_N_TASKS_MAX,
-                llama_z6_moe_cpu_get(sched, hparams.relu_clamp));
+                llama_z6_moe_cpu_get(sched, hparams.relu_clamp, z6_peer));
         ggml_build_forward_expand(gf, moe_out);
         cb(moe_out, "ffn_moe_out", il);
         return moe_out;

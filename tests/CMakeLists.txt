@@ -397,6 +397,9 @@ llama_build_and_test(test-z6-lettura.cpp LINK ggml)
 # Hot expert batches with many pairs
 llama_build_and_test(test-z6-caldi.cpp LINK ggml)
 
+# Hot batch graph with shared work and mapped host memory
+llama_build_and_test(test-z6-hot-graph.cpp LINK ggml)
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 

@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <utility>
@@ -43,6 +44,23 @@ public:
 
     // true with part 16
     static bool keeps_experts();
+
+    // Z6 (L101): the state of one asynchronous hot-expert call in reading
+    struct hot_call {
+        void           * device  = nullptr;
+        ggml_backend_t   backend = nullptr;
+        const float    * y       = nullptr;
+    };
+
+    // true if up has a prepared graph for LLAMA_Z6_CALDI_LETTURA=1
+    bool hot_reading(const ggml_tensor * up) const;
+    // the position of each expert in copy[0] and copy[1], or nullptr
+    const int32_t * hot_slots(const ggml_tensor * up) const;
+    // starts a graph without waiting; the call must be waited with hot_wait
+    bool hot_launch(const ggml_tensor * up, const float * x, size_t nb_x, const int32_t * pairs, const int32_t * jobs,
+            int n_tokens, int n_pairs, int n_jobs, float limit, hot_call & call) const;
+    void hot_wait(hot_call & call) const;
+    const float * hot_result(const hot_call & call) const;
 
     ~llama_z6_peer();
 

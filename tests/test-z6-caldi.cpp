@@ -523,9 +523,12 @@ int main(int argc, char ** argv) {
             ++runs;
         } else {
             const case_def cases[] = {
+                { 32, 1, 1, 1, 10, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
                 { 37, 1, 1, 1, 11, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
                 { 511, 7, 2, 2, 22, 1.5f, false, "ggml_internal_hot_rows", true, 0 },
+                { 511, 7, 2, 2, 23, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
                 { 1000, 16, 3, 3, 33, 0.0f, true, "ggml_internal_hot_batch", true, 0 },
+                { 1024, 16, 3, 3, 34, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
                 { 2048, 16, 4, 4, 44, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
                 { 2048, 65, 3, 3, 55, 0.0f, false, "ggml_internal_hot_batch", true, 0 },
                 { 2048, 130, 5, 5, 66, 1.5f, false, "ggml_internal_hot_batch", true, 0 },

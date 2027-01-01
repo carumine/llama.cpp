@@ -17,7 +17,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -64,6 +66,54 @@ static bool z6_peer_messages_on() {
         return env != nullptr && strcmp(env, "1") == 0;
     }();
     return on;
+}
+
+// Z6 (L101): hot experts of large batches on the helper, while the CPU computes the others
+static bool z6_peer_reading_on() {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_Z6_CALDI_LETTURA");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return on;
+}
+
+static void z6_peer_reading_warn(const char * what) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true, std::memory_order_relaxed)) {
+        LLAMA_LOG_WARN("llama_z6_peer: LLAMA_Z6_CALDI_LETTURA: %s; the CPU computes all the experts\n", what);
+    }
+}
+
+// This is the host layout of ggml_internal_hot_batch_call. Keep it identical to the CUDA declaration.
+struct z6_hot_batch_call {
+    const float   * x;
+    const int32_t * pairs;
+    const int32_t * jobs;
+    float         * y;
+    int32_t         n_tokens, n_pairs, n_jobs;
+    float           limit;
+};
+
+static size_t z6_hot_batch_align(size_t n) {
+    return (n + 255) & ~(size_t) 255;
+}
+
+static size_t z6_hot_batch_workspace_size(int32_t n_tokens, int32_t n_pairs, int32_t n_jobs) {
+    if (n_tokens <= 0 || n_tokens > 2048 || n_pairs <= 0 || n_jobs <= 0 ||
+            (size_t) n_pairs > 60u*1024u*1024u/sizeof(int32_t) || (size_t) n_jobs > 60u*1024u*1024u/(3*sizeof(int32_t))) {
+        return 0;
+    }
+    const size_t pass = n_pairs < 4096 ? (size_t) n_pairs : 4096;
+    size_t size = 0;
+    auto add = [&](size_t n) { size += z6_hot_batch_align(n); };
+    add((size_t) n_tokens*LLAMA_Z6_HOT_N_EMBD);
+    add((size_t) n_tokens*(LLAMA_Z6_HOT_N_EMBD/32)*sizeof(float));
+    add((size_t) n_pairs*sizeof(int32_t));
+    add((size_t) 3*n_jobs*sizeof(int32_t));
+    add(pass*LLAMA_Z6_HOT_N_FF);
+    add(pass*(LLAMA_Z6_HOT_N_FF/32)*sizeof(float));
+    add(2*pass*LLAMA_Z6_HOT_N_EMBD*sizeof(float));
+    return size <= 60u*1024u*1024u ? size : 0;
 }
 
 // Z6 (L47): the experts of the layers in the lines of LLAMA_Z6_ESPERTI_CALDI, by layer and device
@@ -174,6 +224,34 @@ struct llama_z6_peer::impl {
             return ffn ? "z6_peer_put_ffn" : "z6_peer_put";
         }
     };
+
+    // Z6 (L101): one set of work and host memory per helper, shared by its layers
+    struct reading_device {
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_backend_buffer_ptr host;
+        ggml_tensor * scratch = nullptr;
+        ggml_tensor * out      = nullptr;
+        float         * x      = nullptr;
+        int32_t       * pairs  = nullptr;
+        int32_t       * jobs   = nullptr;
+        float         * y      = nullptr;
+        size_t          max_pairs = 0;
+        size_t          max_jobs  = 0;
+        std::mutex      mutex;
+    };
+
+    struct reading_layer {
+        reading_device * device  = nullptr;
+        ggml_backend_t   backend = nullptr;
+        ggml_context_ptr ctx;
+        ggml_cgraph    * graph  = nullptr;
+        z6_hot_batch_call call = {};
+        const int32_t  * slots  = nullptr;
+    };
+
+    std::map<ggml_backend_dev_t, std::unique_ptr<reading_device>> reading_devices;
+    std::map<const ggml_tensor *, std::unique_ptr<reading_layer>> reading_layers;
 
     // the layers of a device (owner) whose matmuls are divided with another one (helper)
     struct pair {
@@ -754,6 +832,139 @@ struct llama_z6_peer::impl {
         return test_pair(p);
     }
 
+    // Z6 (L101): prepare one graph per hot layer, without changing the graphs of generation
+    void init_reading() {
+        if (!z6_peer_reading_on()) {
+            return;
+        }
+        struct spec {
+            pair * p;
+            task * t;
+            size_t max_pairs, max_jobs, scratch;
+        };
+        struct device_spec {
+            ggml_backend_t backend = nullptr;
+            size_t max_pairs = 0, max_jobs = 0, scratch = 0;
+        };
+        std::vector<spec> specs;
+        std::map<ggml_backend_dev_t, device_spec> devices;
+        for (auto & p : pairs) {
+            for (auto & t : p.tasks) {
+                if (!t.hot) {
+                    continue;
+                }
+                const int64_t n_used = p.model->hparams.n_expert_used(t.il);
+                if (n_used <= 0 || n_used > std::numeric_limits<int32_t>::max()/2048 || t.experts.empty() || t.copy[0] == nullptr || t.copy[1] == nullptr) {
+                    z6_peer_reading_warn("a hot layer has no usable expert list");
+                    continue;
+                }
+                const int64_t max_pairs = 2048*n_used;
+                const size_t max_jobs = t.experts.size();
+                if (max_jobs > (size_t) std::numeric_limits<int32_t>::max()) {
+                    z6_peer_reading_warn("too many experts in a hot layer");
+                    continue;
+                }
+                const size_t scratch = z6_hot_batch_workspace_size(2048, (int32_t) max_pairs, (int32_t) max_jobs);
+                if (scratch == 0) {
+                    z6_peer_reading_warn("the workspace of a hot layer is too large");
+                    continue;
+                }
+                specs.push_back({ &p, &t, (size_t) max_pairs, max_jobs, scratch });
+                auto & d = devices[ggml_backend_get_device(p.helper)];
+                d.backend   = p.helper;
+                d.max_pairs = std::max(d.max_pairs, (size_t) max_pairs);
+                d.max_jobs  = std::max(d.max_jobs, max_jobs);
+                d.scratch   = std::max(d.scratch, scratch);
+            }
+        }
+        if (specs.empty()) {
+            return;
+        }
+
+        for (auto & [device, d] : devices) {
+            const ggml_backend_t backend = d.backend;
+            auto dev = std::make_unique<reading_device>();
+            dev->max_pairs = d.max_pairs;
+            dev->max_jobs  = d.max_jobs;
+            dev->ctx = init_ctx(2, 0);
+            if (!dev->ctx) {
+                z6_peer_reading_warn("cannot create the work context");
+                continue;
+            }
+            dev->scratch = ggml_new_tensor_1d(dev->ctx.get(), GGML_TYPE_I8, d.scratch);
+            dev->out     = ggml_new_tensor_1d(dev->ctx.get(), GGML_TYPE_I32, 1);
+            dev->buf.reset(ggml_backend_alloc_ctx_tensors(dev->ctx.get(), backend));
+
+            const size_t x_bytes     = 2048*LLAMA_Z6_HOT_N_EMBD*sizeof(float);
+            const size_t pairs_bytes = d.max_pairs*sizeof(int32_t);
+            const size_t jobs_bytes  = 3*d.max_jobs*sizeof(int32_t);
+            const size_t y_bytes     = d.max_pairs*LLAMA_Z6_HOT_N_EMBD*sizeof(float);
+            const size_t pairs_off   = z6_hot_batch_align(x_bytes);
+            const size_t jobs_off    = pairs_off + z6_hot_batch_align(pairs_bytes);
+            const size_t y_off       = jobs_off + z6_hot_batch_align(jobs_bytes);
+            const size_t host_bytes  = y_off + z6_hot_batch_align(y_bytes);
+            ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            dev->host.reset(buft_host != nullptr ? ggml_backend_buft_alloc_buffer(buft_host, host_bytes) : nullptr);
+            if (!dev->buf || !dev->host || dev->scratch == nullptr || dev->out == nullptr || ggml_backend_buffer_get_base(dev->host.get()) == nullptr) {
+                z6_peer_reading_warn("not enough memory on the helper");
+                continue;
+            }
+            uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(dev->host.get());
+            dev->x     = (float *) base;
+            dev->pairs = (int32_t *) (base + pairs_off);
+            dev->jobs  = (int32_t *) (base + jobs_off);
+            dev->y     = (float *) (base + y_off);
+            reading_devices.emplace(device, std::move(dev));
+        }
+
+        for (auto & s : specs) {
+            const auto it = reading_devices.find(ggml_backend_get_device(s.p->helper));
+            if (it == reading_devices.end()) {
+                continue;
+            }
+            reading_device * dev = it->second.get();
+            if (s.max_pairs > dev->max_pairs || s.max_jobs > dev->max_jobs) {
+                continue;
+            }
+            auto layer = std::make_unique<reading_layer>();
+            layer->device  = dev;
+            layer->backend = s.p->helper;
+            layer->slots   = s.t->slot_of.data();
+            layer->ctx = init_ctx(4, 4);
+            if (!layer->ctx) {
+                z6_peer_reading_warn("cannot create the graph context");
+                continue;
+            }
+            layer->call = { dev->x, dev->pairs, dev->jobs, dev->y, 1, 1, 1, s.p->limit };
+            dev->pairs[0] = 0;
+            dev->jobs[0] = 0;
+            dev->jobs[1] = 0;
+            dev->jobs[2] = 1;
+            ggml_tensor * args[] = { s.t->copy[0], s.t->copy[1], dev->scratch };
+            ggml_tensor * res = ggml_custom_4d(layer->ctx.get(), GGML_TYPE_I32, 1, 1, 1, 1, args, 3, nullptr, 1,
+                const_cast<char *>("ggml_internal_hot_batch"));
+            if (res == nullptr) {
+                z6_peer_reading_warn("cannot create the hot batch node");
+                continue;
+            }
+            const int64_t addr = (intptr_t) &layer->call;
+            memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+            res->buffer = dev->out->buffer;
+            res->data   = dev->out->data;
+            layer->graph = ggml_new_graph_custom(layer->ctx.get(), 4, false);
+            if (layer->graph == nullptr) {
+                z6_peer_reading_warn("cannot create the hot batch graph");
+                continue;
+            }
+            ggml_build_forward_expand(layer->graph, res);
+            if (!ggml_backend_supports_op(layer->backend, res)) {
+                z6_peer_reading_warn("the helper does not support the hot batch graph");
+                continue;
+            }
+            reading_layers.emplace(s.t->w[0], std::move(layer));
+        }
+    }
+
     // Z6 (L74): the products of the owner with the message that is in the host memory
     static bool test_joined(const pair & p, const task & t, const std::vector<float> & x_q8_1, int64_t nt, int32_t message) {
         const ggml_tensor * first = p.model->layers[t.il].wq;
@@ -1125,6 +1336,70 @@ bool llama_z6_peer::keeps_experts() {
     return (z6_peer_parts() & 16) != 0;
 }
 
+bool llama_z6_peer::hot_reading(const ggml_tensor * up) const {
+    return z6_peer_reading_on() && up != nullptr && pimpl->reading_layers.count(up) != 0;
+}
+
+const int32_t * llama_z6_peer::hot_slots(const ggml_tensor * up) const {
+    if (!hot_reading(up)) {
+        return nullptr;
+    }
+    return pimpl->reading_layers.at(up)->slots;
+}
+
+bool llama_z6_peer::hot_launch(const ggml_tensor * up, const float * x, size_t nb_x, const int32_t * pairs, const int32_t * jobs,
+        int n_tokens, int n_pairs, int n_jobs, float limit, hot_call & call) const {
+    if (!hot_reading(up)) {
+        return false;
+    }
+    if (call.device != nullptr || x == nullptr || pairs == nullptr || jobs == nullptr ||
+            n_tokens <= 0 || n_tokens > 2048 || n_pairs <= 0 || n_jobs <= 0 || nb_x < LLAMA_Z6_HOT_N_EMBD*sizeof(float)) {
+        z6_peer_reading_warn("invalid hot batch arguments");
+        return false;
+    }
+    impl::reading_layer * layer = pimpl->reading_layers.at(up).get();
+    impl::reading_device * dev  = layer->device;
+    if ((size_t) n_pairs > dev->max_pairs || (size_t) n_jobs > dev->max_jobs || !dev->mutex.try_lock()) {
+        z6_peer_reading_warn("the helper is busy or the call is too large");
+        return false;
+    }
+    auto unlock = [&] { dev->mutex.unlock(); };
+    for (int it = 0; it < n_tokens; ++it) {
+        memcpy(dev->x + (size_t) it*LLAMA_Z6_HOT_N_EMBD, (const uint8_t *) x + (size_t) it*nb_x, LLAMA_Z6_HOT_N_EMBD*sizeof(float));
+    }
+    memcpy(dev->pairs, pairs, (size_t) n_pairs*sizeof(int32_t));
+    memcpy(dev->jobs, jobs, (size_t) 3*n_jobs*sizeof(int32_t));
+    layer->call.n_tokens = n_tokens;
+    layer->call.n_pairs  = n_pairs;
+    layer->call.n_jobs   = n_jobs;
+    layer->call.limit    = limit;
+    if (ggml_backend_graph_compute_async(layer->backend, layer->graph) != GGML_STATUS_SUCCESS) {
+        ggml_backend_synchronize(layer->backend);
+        unlock();
+        z6_peer_reading_warn("cannot launch the hot batch graph");
+        return false;
+    }
+    call.device  = dev;
+    call.backend = layer->backend;
+    call.y       = dev->y;
+    return true;
+}
+
+void llama_z6_peer::hot_wait(hot_call & call) const {
+    if (call.device == nullptr) {
+        return;
+    }
+    impl::reading_device * dev = (impl::reading_device *) call.device;
+    ggml_backend_synchronize(call.backend);
+    dev->mutex.unlock();
+    call.device  = nullptr;
+    call.backend = nullptr;
+}
+
+const float * llama_z6_peer::hot_result(const hot_call & call) const {
+    return call.y;
+}
+
 std::unique_ptr<llama_z6_peer> llama_z6_peer::init(const llama_model & model, const std::vector<ggml_backend_t> & backends, llama_moe_cache * cache) {
     const int parts = z6_peer_parts();
     if (parts <= 0 || model.no_alloc() || model.arch != LLM_ARCH_NEMOCHONK) {
@@ -1314,6 +1589,7 @@ std::unique_ptr<llama_z6_peer> llama_z6_peer::init(const llama_model & model, co
     if (im.pairs.empty()) {
         return nullptr;
     }
+    im.init_reading();
     return res;
 }
 

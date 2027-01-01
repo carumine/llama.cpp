@@ -1,5 +1,7 @@
 #include "llama-z6-moe-cpu.h"
 
+#include "llama-z6-peer.h"
+
 #include "llama-ext.h"
 
 #include "llama-impl.h"
@@ -90,6 +92,11 @@ struct llama_z6_moe_cpu_queue {
 
 struct llama_z6_moe_cpu {
     float clamp = 0.0f;
+    const llama_z6_peer * peer = nullptr;
+    std::mutex compute_mutex;
+    llama_z6_peer::hot_call hot_call;
+    std::vector<int32_t> hot_pairs, hot_jobs, hot_row, hot_slot;
+    bool hot_active = false;
 
     // the CPUs of this process on each NUMA node, empty if the threads do not stay on a node
     std::vector<std::vector<int>> cpus;
@@ -121,7 +128,7 @@ struct llama_z6_moe_cpu {
     std::vector<task>    tasks;
 };
 
-llama_z6_moe_cpu * llama_z6_moe_cpu_get(const void * owner, float clamp) {
+llama_z6_moe_cpu * llama_z6_moe_cpu_get(const void * owner, float clamp, const llama_z6_peer * peer) {
     static std::mutex mutex;
     static std::map<const void *, std::unique_ptr<llama_z6_moe_cpu>> all;
     std::lock_guard<std::mutex> lock(mutex);
@@ -130,6 +137,7 @@ llama_z6_moe_cpu * llama_z6_moe_cpu_get(const void * owner, float clamp) {
         st = std::make_unique<llama_z6_moe_cpu>();
     }
     st->clamp = clamp;
+    st->peer  = peer;
     return st.get();
 }
 
@@ -824,6 +832,11 @@ void barrier(llama_z6_moe_cpu & st, int nth) {
 void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args & a, int ith, int nth) {
     const int nb_in = a.n_embd/QK;
     const int nb_ff = a.n_ff/QK;
+    const bool reading = st.peer != nullptr && st.peer->hot_reading(a.up_tensor);
+    std::unique_lock<std::mutex> compute_lock;
+    if (ith == 0 && reading) {
+        compute_lock.lock();
+    }
 
     // the first thread allocates, then lists the tokens of each expert while the others quantize the input
     if (ith == 0) {
@@ -832,6 +845,18 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
         st.d.get((size_t) a.n_tokens*nb_in);
         st.out.get((size_t) a.n_tokens*a.n_used*a.n_embd);
         st.next.store(0, std::memory_order_relaxed);
+        st.hot_active = false;
+        st.hot_call   = {};
+        st.hot_pairs.clear();
+        st.hot_jobs.clear();
+        if (reading) {
+            const int32_t * slots = st.peer->hot_slots(a.up_tensor);
+            st.hot_slot.assign(a.n_expert, -1);
+            if (slots != nullptr) {
+                std::copy(slots, slots + a.n_expert, st.hot_slot.begin());
+            }
+            st.hot_row.assign((size_t) a.n_tokens*a.n_used, -1);
+        }
     }
     barrier(st, nth);
 
@@ -859,6 +884,24 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
                 st.list[pos[ids[k]]++] = it*a.n_used + k;
             }
         }
+        if (reading) {
+            for (int e = 0; e < a.n_expert; ++e) {
+                if (st.hot_slot[e] < 0) {
+                    continue;
+                }
+                const int first = (int) st.hot_pairs.size();
+                for (int i = st.begin[e]; i < st.begin[e + 1]; ++i) {
+                    const int32_t row = st.list[i];
+                    st.hot_row[row] = (int32_t) st.hot_pairs.size();
+                    st.hot_pairs.push_back(row/a.n_used);
+                }
+                if ((int) st.hot_pairs.size() > first) {
+                    st.hot_jobs.push_back(st.hot_slot[e]);
+                    st.hot_jobs.push_back(first);
+                    st.hot_jobs.push_back((int) st.hot_pairs.size() - first);
+                }
+            }
+        }
         st.tasks.clear();
         for (int e = 0; e < a.n_expert; ++e) {
             const int n = st.begin[e + 1] - st.begin[e];
@@ -874,6 +917,10 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
         std::sort(st.tasks.begin(), st.tasks.end(), [](const llama_z6_moe_cpu::task & x, const llama_z6_moe_cpu::task & y) {
             return x.n != y.n ? x.n > y.n : x.first < y.first;
         });
+        if (reading && !st.hot_pairs.empty()) {
+            st.hot_active = st.peer->hot_launch(a.up_tensor, (const float *) a.x, a.nb_x, st.hot_pairs.data(), st.hot_jobs.data(),
+                a.n_tokens, (int) st.hot_pairs.size(), (int) st.hot_jobs.size()/3, st.clamp, st.hot_call);
+        }
     }
     {
         const int n_threads = nth > 1 ? nth - 1 : 1;
@@ -903,6 +950,9 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
             break;
         }
         const auto & task = st.tasks[i];
+        if (st.hot_active && st.hot_slot[task.expert] >= 0) {
+            continue;
+        }
 
         acts    in [MAX_TASK];
         acts    hid[MAX_TASK];
@@ -952,22 +1002,35 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
             rows<NG>(down, r, a.n_ff, packed.p, y, task.n, *sc.p, r + QK < a.n_embd ? down + (size_t) (r + QK)*nb_ff*BS : next_up);
         }
     }
+    if (ith == 0 && st.hot_active) {
+        st.peer->hot_wait(st.hot_call);
+    }
     barrier(st, nth);
 
     // the sum does not depend on which thread computed each expert, nor on their order
+    const float * hot_y = st.hot_active ? st.peer->hot_result(st.hot_call) : nullptr;
+    auto row = [&](int it, int k) -> const float * {
+        const int32_t selected = it*a.n_used + k;
+        if (st.hot_active && st.hot_row[selected] >= 0) {
+            return hot_y + (size_t) st.hot_row[selected]*a.n_embd;
+        }
+        return st.out.p + (size_t) selected*a.n_embd;
+    };
     for (int it = (int) ((int64_t) a.n_tokens*ith/nth); it < (int) ((int64_t) a.n_tokens*(ith + 1)/nth); ++it) {
         const float * w = (const float *) (a.w + it*a.nb_w);
-        const float * o = st.out.p + (size_t) it*a.n_used*a.n_embd;
         float       * y = (float *) (a.y + it*a.nb_y);
         for (int i = 0; i < a.n_embd; i += 16) {
-            __m512 sum = _mm512_mul_ps(_mm512_loadu_ps(o + i), _mm512_set1_ps(w[0]));
+            __m512 sum = _mm512_mul_ps(_mm512_loadu_ps(row(it, 0) + i), _mm512_set1_ps(w[0]));
             for (int k = 1; k < a.n_used; ++k) {
-                sum = _mm512_fmadd_ps(_mm512_loadu_ps(o + (size_t) k*a.n_embd + i), _mm512_set1_ps(w[k]), sum);
+                sum = _mm512_fmadd_ps(_mm512_loadu_ps(row(it, k) + i), _mm512_set1_ps(w[k]), sum);
             }
             _mm512_storeu_ps(y + i, sum);
         }
     }
     barrier(st, nth);
+    if (ith == 0 && compute_lock.owns_lock()) {
+        compute_lock.unlock();
+    }
 }
 
 void llama_z6_moe_cpu_rows_reserve(llama_z6_moe_cpu & st, int n_ff, int n_rows) {
@@ -2292,6 +2355,7 @@ void llama_z6_moe_cpu_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
     a.x    = (const uint8_t *) x->data;    a.nb_x    = x->nb[1];
     a.ids  = (const uint8_t *) ids->data;  a.nb_ids  = ids->nb[1];
     a.w    = (const uint8_t *) w->data;    a.nb_w    = w->nb[2];
+    a.up_tensor = up;
     a.up   = (const uint8_t *) up->data;   a.nb_up   = up->nb[2];
     a.down = (const uint8_t *) down->data; a.nb_down = down->nb[2];
     a.y    = (uint8_t *) dst->data;        a.nb_y    = dst->nb[1];

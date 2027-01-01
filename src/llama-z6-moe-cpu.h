@@ -4,6 +4,7 @@
 #include <cstdint>
 
 struct ggml_tensor;
+struct llama_z6_peer;
 
 // Z6 (L26): LLAMA_Z6_ESPERTI_CPU=N computes the host experts of the large ubatches (32 tokens or more) on the CPU with N threads, instead of
 // uploading all their weights to the device at each ubatch. An ubatch of 1024 tokens uses nearly all the experts: the upload of 1.7 GB for each
@@ -20,7 +21,7 @@ bool llama_z6_moe_cpu_ok(const ggml_tensor * up, const ggml_tensor * down, int64
 // buffers and barrier of the threads that compute the graphs of an owner (its scheduler), which computes one graph at a time
 // clamp: limit*tanh(x/limit) before the squared ReLU, 0 = none
 struct llama_z6_moe_cpu;
-llama_z6_moe_cpu * llama_z6_moe_cpu_get(const void * owner, float clamp);
+llama_z6_moe_cpu * llama_z6_moe_cpu_get(const void * owner, float clamp, const llama_z6_peer * peer = nullptr);
 
 // custom op: src = input [n_embd, n_tokens], experts selected [n_used, n_tokens], weights [1, n_used, n_tokens], up, down
 // result [n_embd, n_tokens]: for each token the weighted sum of its experts, summed in the order of the selection
@@ -32,6 +33,7 @@ struct llama_z6_moe_cpu_args {
     const uint8_t * x;    size_t nb_x;    // F32
     const uint8_t * ids;  size_t nb_ids;  // I32
     const uint8_t * w;    size_t nb_w;    // F32
+    const ggml_tensor * up_tensor = nullptr; // the tensor pointer used to find the peer graph
     const uint8_t * up;   size_t nb_up;   // MXFP4, size of an expert
     const uint8_t * down; size_t nb_down;
     uint8_t       * y;    size_t nb_y;    // F32
