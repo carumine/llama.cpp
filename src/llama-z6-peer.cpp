@@ -1347,42 +1347,65 @@ const int32_t * llama_z6_peer::hot_slots(const ggml_tensor * up) const {
     return pimpl->reading_layers.at(up)->slots;
 }
 
-bool llama_z6_peer::hot_launch(const ggml_tensor * up, const float * x, size_t nb_x, const int32_t * pairs, const int32_t * jobs,
-        int n_tokens, int n_pairs, int n_jobs, float limit, hot_call & call) const {
+bool llama_z6_peer::hot_prepare(const ggml_tensor * up, const float * x, size_t nb_x, int n_tokens, int n_pairs, int n_jobs, float limit, hot_call & call) const {
     if (!hot_reading(up)) {
         return false;
     }
-    if (call.device != nullptr || x == nullptr || pairs == nullptr || jobs == nullptr ||
-            n_tokens <= 0 || n_tokens > 2048 || n_pairs <= 0 || n_jobs <= 0 || nb_x < LLAMA_Z6_HOT_N_EMBD*sizeof(float)) {
-        z6_peer_reading_warn("invalid hot batch arguments");
+    if (call.device != nullptr || x == nullptr || n_tokens <= 0 || n_tokens > 2048 || n_pairs <= 0 || n_jobs <= 0 ||
+            nb_x < LLAMA_Z6_HOT_N_EMBD*sizeof(float)) {
         return false;
     }
     impl::reading_layer * layer = pimpl->reading_layers.at(up).get();
     impl::reading_device * dev  = layer->device;
     if ((size_t) n_pairs > dev->max_pairs || (size_t) n_jobs > dev->max_jobs || !dev->mutex.try_lock()) {
-        z6_peer_reading_warn("the helper is busy or the call is too large");
         return false;
     }
-    auto unlock = [&] { dev->mutex.unlock(); };
-    for (int it = 0; it < n_tokens; ++it) {
-        memcpy(dev->x + (size_t) it*LLAMA_Z6_HOT_N_EMBD, (const uint8_t *) x + (size_t) it*nb_x, LLAMA_Z6_HOT_N_EMBD*sizeof(float));
+    call.device   = dev;
+    call.backend  = layer->backend;
+    call.x        = dev->x;
+    call.y        = dev->y;
+    call.n_tokens = n_tokens;
+    layer->call.n_tokens = n_tokens;
+    layer->call.limit    = limit;
+    return true;
+}
+
+void llama_z6_peer::hot_copy_x(const hot_call & call, const float * x, size_t nb_x, int token) const {
+    if (call.x == nullptr || x == nullptr || token < 0 || token >= call.n_tokens || nb_x < LLAMA_Z6_HOT_N_EMBD*sizeof(float)) {
+        return;
+    }
+    memcpy(call.x + (size_t) token*LLAMA_Z6_HOT_N_EMBD, (const uint8_t *) x + (size_t) token*nb_x, LLAMA_Z6_HOT_N_EMBD*sizeof(float));
+}
+
+bool llama_z6_peer::hot_launch(const ggml_tensor * up, const int32_t * pairs, const int32_t * jobs, int n_pairs, int n_jobs, hot_call & call) const {
+    if (!hot_reading(up) || call.device == nullptr || pairs == nullptr || jobs == nullptr || n_pairs <= 0 || n_jobs <= 0) {
+        return false;
+    }
+    impl::reading_layer * layer = pimpl->reading_layers.at(up).get();
+    impl::reading_device * dev  = layer->device;
+    if ((size_t) n_pairs > dev->max_pairs || (size_t) n_jobs > dev->max_jobs) {
+        return false;
     }
     memcpy(dev->pairs, pairs, (size_t) n_pairs*sizeof(int32_t));
     memcpy(dev->jobs, jobs, (size_t) 3*n_jobs*sizeof(int32_t));
-    layer->call.n_tokens = n_tokens;
-    layer->call.n_pairs  = n_pairs;
-    layer->call.n_jobs   = n_jobs;
-    layer->call.limit    = limit;
+    layer->call.n_pairs = n_pairs;
+    layer->call.n_jobs  = n_jobs;
     if (ggml_backend_graph_compute_async(layer->backend, layer->graph) != GGML_STATUS_SUCCESS) {
         ggml_backend_synchronize(layer->backend);
-        unlock();
-        z6_peer_reading_warn("cannot launch the hot batch graph");
+        dev->mutex.unlock();
+        call = {};
         return false;
     }
-    call.device  = dev;
-    call.backend = layer->backend;
-    call.y       = dev->y;
     return true;
+}
+
+void llama_z6_peer::hot_cancel(hot_call & call) const {
+    if (call.device == nullptr) {
+        return;
+    }
+    impl::reading_device * dev = (impl::reading_device *) call.device;
+    dev->mutex.unlock();
+    call = {};
 }
 
 void llama_z6_peer::hot_wait(hot_call & call) const {
@@ -1392,8 +1415,10 @@ void llama_z6_peer::hot_wait(hot_call & call) const {
     impl::reading_device * dev = (impl::reading_device *) call.device;
     ggml_backend_synchronize(call.backend);
     dev->mutex.unlock();
-    call.device  = nullptr;
-    call.backend = nullptr;
+    call.device   = nullptr;
+    call.backend  = nullptr;
+    call.x        = nullptr;
+    call.n_tokens = 0;
 }
 
 const float * llama_z6_peer::hot_result(const hot_call & call) const {

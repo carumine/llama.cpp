@@ -1,6 +1,7 @@
 #include "llama-z6-moe-cpu.h"
 
 #include "llama-z6-peer.h"
+#include "llama-z6-hot.h"
 
 #include "llama-ext.h"
 
@@ -845,10 +846,11 @@ static bool z6_reading_times_on() {
 void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args & a, int ith, int nth) {
     const bool timed = ith == 0 && a.n_tokens >= 1000 && z6_reading_times_on();
     int64_t    tm[6] = {};
+    int64_t    launch_begin = 0, launch_end = 0;
     if (timed) { tm[0] = ggml_time_us(); }
     const int nb_in = a.n_embd/QK;
     const int nb_ff = a.n_ff/QK;
-    const bool reading = st.peer != nullptr && st.peer->hot_reading(a.up_tensor);
+    const bool reading = st.peer != nullptr && a.n_embd == LLAMA_Z6_HOT_N_EMBD && a.n_ff == LLAMA_Z6_HOT_N_FF && st.peer->hot_reading(a.up_tensor);
     std::unique_lock<std::mutex> compute_lock;
     if (ith == 0 && reading) {
         compute_lock = std::unique_lock<std::mutex>(st.compute_mutex);
@@ -868,10 +870,18 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
         if (reading) {
             const int32_t * slots = st.peer->hot_slots(a.up_tensor);
             st.hot_slot.assign(a.n_expert, -1);
+            int n_hot = 0;
             if (slots != nullptr) {
                 std::copy(slots, slots + a.n_expert, st.hot_slot.begin());
+                for (int e = 0; e < a.n_expert; ++e) {
+                    n_hot += st.hot_slot[e] >= 0;
+                }
             }
             st.hot_row.assign((size_t) a.n_tokens*a.n_used, -1);
+            const int64_t max_pairs = (int64_t) a.n_tokens*a.n_used;
+            if (n_hot > 0 && max_pairs <= INT32_MAX) {
+                st.peer->hot_prepare(a.up_tensor, (const float *) a.x, a.nb_x, a.n_tokens, (int) max_pairs, n_hot, st.clamp, st.hot_call);
+            }
         }
     }
     barrier(st, nth);
@@ -933,10 +943,7 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
         std::sort(st.tasks.begin(), st.tasks.end(), [](const llama_z6_moe_cpu::task & x, const llama_z6_moe_cpu::task & y) {
             return x.n != y.n ? x.n > y.n : x.first < y.first;
         });
-        if (reading && !st.hot_pairs.empty()) {
-            st.hot_active = st.peer->hot_launch(a.up_tensor, (const float *) a.x, a.nb_x, st.hot_pairs.data(), st.hot_jobs.data(),
-                a.n_tokens, (int) st.hot_pairs.size(), (int) st.hot_jobs.size()/3, st.clamp, st.hot_call);
-        }
+        st.hot_active = reading && st.hot_call.device != nullptr && !st.hot_pairs.empty();
         if (timed) { tm[1] = ggml_time_us(); }
     }
     {
@@ -944,11 +951,25 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
         const int i         = nth > 1 ? ith - 1 : 0;
         if (i >= 0) {
             for (int it = (int) ((int64_t) a.n_tokens*i/n_threads); it < (int) ((int64_t) a.n_tokens*(i + 1)/n_threads); ++it) {
+                if (st.hot_call.x != nullptr) {
+                    st.peer->hot_copy_x(st.hot_call, (const float *) a.x, a.nb_x, it);
+                }
                 quantize_row((const float *) (a.x + it*a.nb_x), a.n_embd, input(it));
             }
         }
     }
     barrier(st, nth);
+    if (ith == 0) {
+        if (timed) { launch_begin = ggml_time_us(); }
+        if (st.hot_active) {
+            if (!st.peer->hot_launch(a.up_tensor, st.hot_pairs.data(), st.hot_jobs.data(), (int) st.hot_pairs.size(), (int) st.hot_jobs.size()/3, st.hot_call)) {
+                GGML_ABORT("LLAMA_Z6_CALDI_LETTURA: failed to launch the hot expert graph; the CPU cannot take over after the thread barrier");
+            }
+        } else if (st.hot_call.device != nullptr) {
+            st.peer->hot_cancel(st.hot_call);
+        }
+        if (timed) { launch_end = ggml_time_us(); }
+    }
 
     static thread_local buffer<scratch> sc;
     static thread_local buffer<int8_t>  hq;
@@ -1052,7 +1073,9 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
         static z6_reading_times r;
         static int64_t last_end = 0;
         tm[5] = ggml_time_us();
-        for (int i = 0; i < 5; ++i) { r.sum[i] += (tm[i + 1] - tm[i])*1e-3; }
+        r.sum[0] += ((tm[1] - tm[0]) + (launch_end - launch_begin))*1e-3;
+        for (int i = 1; i < 5; ++i) { r.sum[i] += (tm[i + 1] - tm[i])*1e-3; }
+        r.sum[1] -= (launch_end - launch_begin)*1e-3;
         r.sum[5] += last_end != 0 && tm[0] - last_end < 1000000 ? (tm[0] - last_end)*1e-3 : 0.0;
         last_end  = tm[5];
         r.pairs += (int64_t) a.n_tokens*a.n_used;
@@ -1095,7 +1118,7 @@ void llama_z6_moe_cpu_compute(llama_z6_moe_cpu & st, const llama_z6_moe_cpu_args
             }
         }
         if (++r.n == 280) {
-            fprintf(stderr, "z6 lettura: lista e lancio %.2f, CPU %.2f, attesa scheda %.2f, attesa thread %.2f, somma %.2f, fra un livello e l'altro %.2f ms; coppie %.0f, calde %.0f\n",
+            fprintf(stderr, "z6 lettura: lista e lancio %.2f, quantizzazione e CPU %.2f, attesa scheda %.2f, attesa thread %.2f, somma %.2f, fra un livello e l'altro %.2f ms; coppie %.0f, calde %.0f\n",
                 r.sum[0]/r.n, r.sum[1]/r.n, r.sum[2]/r.n, r.sum[3]/r.n, r.sum[4]/r.n, r.sum[5]/r.n, (double) r.pairs/r.n, (double) r.hot/r.n);
             r = {};
         }

@@ -49,16 +49,23 @@ public:
     struct hot_call {
         void           * device  = nullptr;
         ggml_backend_t   backend = nullptr;
+        float          * x       = nullptr;
         const float    * y       = nullptr;
+        int32_t          n_tokens = 0;
     };
 
     // true if up has a prepared graph for LLAMA_Z6_CALDI_LETTURA=1
     bool hot_reading(const ggml_tensor * up) const;
     // the position of each expert in copy[0] and copy[1], or nullptr
     const int32_t * hot_slots(const ggml_tensor * up) const;
+    // reserves the helper before the thread barrier
+    bool hot_prepare(const ggml_tensor * up, const float * x, size_t nb_x, int n_tokens, int n_pairs, int n_jobs, float limit, hot_call & call) const;
+    // copies one input row while the thread quantizes it
+    void hot_copy_x(const hot_call & call, const float * x, size_t nb_x, int token) const;
     // starts a graph without waiting; the call must be waited with hot_wait
-    bool hot_launch(const ggml_tensor * up, const float * x, size_t nb_x, const int32_t * pairs, const int32_t * jobs,
-            int n_tokens, int n_pairs, int n_jobs, float limit, hot_call & call) const;
+    bool hot_launch(const ggml_tensor * up, const int32_t * pairs, const int32_t * jobs,
+            int n_pairs, int n_jobs, hot_call & call) const;
+    void hot_cancel(hot_call & call) const;
     void hot_wait(hot_call & call) const;
     const float * hot_result(const hot_call & call) const;
 
