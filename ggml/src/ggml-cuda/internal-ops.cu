@@ -3,6 +3,7 @@
 #include "common-reduce.cuh"
 #include "convert.cuh"
 #include "internal-hot.cuh"
+#include "internal-hot-batch.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
 
@@ -1454,6 +1455,98 @@ static void ggml_cuda_internal_hot_rows(ggml_backend_cuda_context & ctx, ggml_te
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Many pairs of the same experts, with weights read once per group of 64 pairs.
+// args: up, down, scratch; params: address of ggml_internal_hot_batch_call in host memory
+// result: I32 [1], not written
+static bool ggml_cuda_internal_host_readable(const void * ptr, const bool mapped) {
+    if (ptr == nullptr) {
+        return false;
+    }
+    cudaPointerAttributes attr = {};
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (attr.type == cudaMemoryTypeDevice) {
+        return false;
+    }
+    return !mapped || (attr.type == cudaMemoryTypeHost && attr.devicePointer == ptr);
+}
+
+static bool ggml_cuda_internal_hot_batch_supported(const ggml_tensor * op) {
+    for (int i = 0; i < 3; ++i) {
+        if (op->src[i] == nullptr || !ggml_is_contiguous(op->src[i])) {
+            return false;
+        }
+    }
+    const ggml_internal_hot_batch_call * call =
+        (const ggml_internal_hot_batch_call *) ggml_cuda_internal_address(op, 0);
+    if (!ggml_cuda_internal_host_readable(call, false) || !ggml_cuda_internal_host_readable(call->pairs, false) ||
+            !ggml_cuda_internal_host_readable(call->jobs, false)) {
+        return false;
+    }
+    if (!ggml_cuda_internal_host_readable(call->x, true) || !ggml_cuda_internal_host_readable(call->y, true) ||
+            ((uintptr_t) call->x & 15) != 0) {
+        return false;
+    }
+    const size_t scratch = hot_batch_workspace_size(call->n_tokens, call->n_pairs, call->n_jobs);
+    if (scratch == 0 || ggml_nbytes(op->src[2]) < scratch || ggml_nbytes(op->src[0]) == 0 ||
+            ggml_nbytes(op->src[0]) % HOT_UP_SIZE != 0 || ggml_nbytes(op->src[1]) == 0 ||
+            ggml_nbytes(op->src[1]) % HOT_DOWN_SIZE != 0) {
+        return false;
+    }
+    const int64_t n_slots = std::min(ggml_nbytes(op->src[0])/HOT_UP_SIZE, ggml_nbytes(op->src[1])/HOT_DOWN_SIZE);
+    std::vector<uint8_t> covered(call->n_pairs, 0);
+    int64_t total = 0;
+    for (int j = 0; j < call->n_jobs; ++j) {
+        const int32_t slot  = call->jobs[3*j + 0];
+        const int32_t first = call->jobs[3*j + 1];
+        const int32_t count = call->jobs[3*j + 2];
+        if (slot < 0 || slot >= n_slots || first < 0 || count < 0 || first > call->n_pairs - count) {
+            return false;
+        }
+        for (int k = 0; k < count; ++k) {
+            if (covered[first + k] != 0) {
+                return false;
+            }
+            covered[first + k] = 1;
+        }
+        total += count;
+    }
+    if (total != call->n_pairs) {
+        return false;
+    }
+    for (int i = 0; i < call->n_pairs; ++i) {
+        if (call->pairs[i] < 0 || call->pairs[i] >= call->n_tokens) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ggml_cuda_internal_hot_batch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_internal_hot_batch_call * call =
+        (const ggml_internal_hot_batch_call *) ggml_cuda_internal_address(dst, 0);
+    hot_batch_workspace w;
+    hot_batch_workspace_init(dst->src[2]->data, call->n_tokens, call->n_pairs, call->n_jobs, w);
+    hot_batch_launch(*call, w, (const uint8_t *) dst->src[0]->data, (const uint8_t *) dst->src[1]->data, ctx.stream());
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// The three-argument form is also accepted under the old name. The five-argument
+// form remains the generation path and is unchanged.
+static bool ggml_cuda_internal_hot_rows_any_supported(const ggml_tensor * op) {
+    return op->src[3] == nullptr ? ggml_cuda_internal_hot_batch_supported(op) : ggml_cuda_internal_hot_rows_supported(op);
+}
+
+static void ggml_cuda_internal_hot_rows_any(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[3] == nullptr) {
+        ggml_cuda_internal_hot_batch(ctx, dst);
+    } else {
+        ggml_cuda_internal_hot_rows(ctx, dst);
+    }
+}
+
 // Z6 (L38): two devices that compute parts of the same layer pass tensors to each other through host memory while their graphs run, without the host:
 // each one sends messages with put and waits for those of the other one with get. Both graphs are launched before, with their messages in the same order
 //
@@ -2477,7 +2570,8 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
     { "ggml_internal_host_get",     ggml_cuda_internal_host_get_supported,     ggml_cuda_internal_host_get     },
     { "ggml_internal_hot_split",    ggml_cuda_internal_hot_split_supported,    ggml_cuda_internal_hot_split    },
-    { "ggml_internal_hot_rows",     ggml_cuda_internal_hot_rows_supported,     ggml_cuda_internal_hot_rows     },
+    { "ggml_internal_hot_rows",     ggml_cuda_internal_hot_rows_any_supported, ggml_cuda_internal_hot_rows_any },
+    { "ggml_internal_hot_batch",    ggml_cuda_internal_hot_batch_supported,    ggml_cuda_internal_hot_batch    },
     { "ggml_internal_peer_put",     ggml_cuda_internal_peer_put_supported,     ggml_cuda_internal_peer_put     },
     { "ggml_internal_peer_get",     ggml_cuda_internal_peer_get_supported,     ggml_cuda_internal_peer_get     },
     { "ggml_internal_top_rows",     ggml_cuda_internal_top_rows_supported,     ggml_cuda_internal_top_rows     },

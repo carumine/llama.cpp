@@ -394,6 +394,9 @@ llama_build_and_test(test-moe-cache-ops.cpp)
 # Z6 indexer pick with many tokens
 llama_build_and_test(test-z6-lettura.cpp LINK ggml)
 
+# Hot expert batches with many pairs
+llama_build_and_test(test-z6-caldi.cpp LINK ggml)
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
