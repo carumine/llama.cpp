@@ -99,6 +99,7 @@ companion variables described in the source.
 | `LLAMA_Z6_TAPPE` | off | Enable stage timing; the server also records accepted-token stages when the variable is present. |
 | `LLAMA_Z6_TESTA_PRIMA` | empty (off) | File containing token IDs whose output-head rows are computed early. |
 | `LLAMA_Z6_TESTA_PRIMA_ALTRE` | 0 | Number of additional output-head rows computed by the helper. |
+| `LLAMA_Z6_TESTO_CODA` | off | Reuse unchanged chat text and safe token prefixes; exact `1`. |
 | `LLAMA_Z6_UN_GIRO` | off | Skip zero-slot expert matmuls and use one pass for cached/copied experts; exact `1`. |
 | `LLAMA_Z6_VALORI_QUOTA` | 0.33,0.33 | Fractions of value rows computed early, `a` for expert layers and `b` for others; clamped to 0–0.9. |
 

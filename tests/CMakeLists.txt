@@ -397,6 +397,10 @@ llama_build_and_test(test-z6-lettura.cpp LINK ggml)
 # Z6 checkpoint storage reuse and copy timing
 llama_build_and_test(test-z6-costo-fisso.cpp)
 
+# Z6 chat prompt tokenization benchmark; run manually with a vocabulary file
+llama_build(test-z6-testo-coda.cpp LINK server-context)
+target_include_directories(test-z6-testo-coda PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+
 # Autonomous CPU reading benchmark; run manually with the required thread/NUMA setup
 llama_build(test-z6-lettura-cpu.cpp LINK llama)
 target_include_directories(test-z6-lettura-cpu PRIVATE ${PROJECT_SOURCE_DIR}/src)

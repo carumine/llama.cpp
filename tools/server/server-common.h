@@ -344,7 +344,8 @@ server_tokens tokenize_chat_prompt(
                                         const std::vector<raw_buffer> & files,
                                         bool chat_input_special,
                                         const mtmd_helper_init_opt & init_opt,
-                                        bool is_placeholder = false);
+                                        bool is_placeholder = false,
+                                        const llama_model * model = nullptr);
 
 /**
  * break the input "prompt" object into multiple prompt if needed, then tokenize them

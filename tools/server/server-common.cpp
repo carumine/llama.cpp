@@ -12,6 +12,8 @@
 
 #include "server-common.h"
 
+#include "../../src/llama-vocab.h"
+
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
@@ -28,7 +30,11 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <memory>
+#include <mutex>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 
 #ifdef _WIN32
 // windows.h defines min and max as macros, which breaks std::min and std::max
@@ -1150,6 +1156,280 @@ server_tokens process_mtmd_prompt(
     return result;
 }
 
+namespace {
+
+struct z6_text_part {
+    std::string text;
+    bool parse_special = true;
+    llama_tokens tokens;
+};
+
+using z6_text_part_ptr = std::shared_ptr<const z6_text_part>;
+
+struct z6_text_cache_state {
+    const llama_vocab * vocab = nullptr;
+    std::vector<z6_text_part_ptr> parts;
+    size_t n_tokens = 0;
+};
+
+struct z6_text_cache {
+    std::mutex mutex;
+    std::shared_ptr<const z6_text_cache_state> state;
+};
+
+using z6_special_pieces_ptr = std::shared_ptr<const std::vector<std::string>>;
+
+struct z6_special_pieces_cache {
+    std::mutex mutex;
+    const llama_vocab * vocab = nullptr;
+    z6_special_pieces_ptr pieces;
+};
+
+struct z6_text_input {
+    const std::string * text = nullptr;
+    bool parse_special = true;
+};
+
+z6_text_cache & z6_text_cache_instance() {
+    static z6_text_cache cache;
+    return cache;
+}
+
+bool z6_text_cache_enabled() {
+    const char * value = std::getenv("LLAMA_Z6_TESTO_CODA");
+    return value && std::strcmp(value, "1") == 0;
+}
+
+// Z6 (L111): hold the lock only while taking or replacing a snapshot.
+std::shared_ptr<const z6_text_cache_state> z6_text_cache_snapshot(const llama_vocab * vocab) {
+    auto & cache = z6_text_cache_instance();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.state && cache.state->vocab == vocab) {
+        return cache.state;
+    }
+    return {};
+}
+
+void z6_text_cache_store(std::shared_ptr<const z6_text_cache_state> state) {
+    auto & cache = z6_text_cache_instance();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.state = std::move(state);
+}
+
+z6_special_pieces_ptr z6_special_pieces_snapshot(const llama_vocab * vocab) {
+    static z6_special_pieces_cache cache;
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.vocab == vocab && cache.pieces) {
+        return cache.pieces;
+    }
+
+    auto pieces = std::make_shared<std::vector<std::string>>();
+    constexpr int special_mask = LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_USER_DEFINED;
+    for (int32_t id = 0; id < llama_vocab_n_tokens(vocab); ++id) {
+        const int attr = static_cast<int>(llama_vocab_get_attr(vocab, id));
+        if (attr & special_mask) {
+            std::string piece = common_token_to_piece(vocab, id, true);
+            if (!piece.empty()) {
+                pieces->push_back(std::move(piece));
+            }
+        }
+    }
+    cache.vocab = vocab;
+    cache.pieces = std::move(pieces);
+    return cache.pieces;
+}
+
+// Z6 (L111): non-ASCII text uses full tokenization for a changed part.
+bool z6_text_is_ascii(const std::string & text) {
+    for (const unsigned char c : text) {
+        if (c == 0 || c >= 0x80) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct z6_special_position {
+    size_t token_index;
+    size_t byte_begin;
+    size_t byte_end;
+    int attr;
+};
+
+bool z6_special_overlap(
+        const std::vector<std::string> & pieces,
+        const std::string & text,
+        const z6_special_position & candidate) {
+    for (const auto & piece : pieces) {
+        size_t search = piece.size() >= candidate.byte_begin ? 0 : candidate.byte_begin - piece.size() + 1;
+        while (search < candidate.byte_end) {
+            const size_t match = text.find(piece, search);
+            if (match == std::string::npos || match >= candidate.byte_end) {
+                break;
+            }
+            const size_t end = match + piece.size();
+            if (end <= candidate.byte_begin) {
+                search = match + 1;
+                continue;
+            }
+            if (match == candidate.byte_begin && end == candidate.byte_end) {
+                search = match + 1;
+                continue;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// Z6 (L111): special tokens are hard BPE boundaries; every other split falls back.
+bool z6_prefix_tokenize(
+        const llama_vocab * vocab,
+        const z6_text_part & old_part,
+        const std::string & new_text,
+        llama_tokens & out,
+        size_t & reused) {
+    // Z6 (L111): specialized tokenizers and space-prefix modes need full tokenization.
+    const std::string tokenizer_model = vocab->get_tokenizer_model();
+    if (llama_vocab_type(vocab) != LLAMA_VOCAB_TYPE_BPE || !old_part.parse_special ||
+        tokenizer_model == "hybriddna" || tokenizer_model == "whitespace" ||
+        vocab->get_add_space_prefix() || vocab->get_metaspace_prepend_scheme() != LLAMA_METASPACE_PREPEND_SCHEME_NEVER ||
+        !z6_text_is_ascii(old_part.text) || !z6_text_is_ascii(new_text)) {
+        return false;
+    }
+    const size_t common = std::mismatch(old_part.text.begin(), old_part.text.end(), new_text.begin(), new_text.end()).first - old_part.text.begin();
+    if (common == 0) {
+        return false;
+    }
+    const auto special_pieces = z6_special_pieces_snapshot(vocab);
+
+    constexpr int special_mask = LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_USER_DEFINED;
+    std::vector<z6_special_position> positions;
+    size_t search_from = 0;
+    for (size_t i = 0; i < old_part.tokens.size(); ++i) {
+        const int attr = static_cast<int>(llama_vocab_get_attr(vocab, old_part.tokens[i]));
+        if ((attr & special_mask) == 0) {
+            continue;
+        }
+        const std::string piece = common_token_to_piece(vocab, old_part.tokens[i], true);
+        if (piece.empty()) {
+            return false;
+        }
+        const size_t pos = old_part.text.find(piece, search_from);
+        if (pos == std::string::npos) {
+            return false;
+        }
+        positions.push_back({ i, pos, pos + piece.size(), attr });
+        search_from = pos + piece.size();
+    }
+
+    for (auto it = positions.rbegin(); it != positions.rend(); ++it) {
+        const auto & pos = *it;
+        if (pos.byte_end >= common || pos.byte_end >= old_part.text.size() || pos.byte_end >= new_text.size()) {
+            continue;
+        }
+        if (pos.attr & (LLAMA_TOKEN_ATTR_LSTRIP | LLAMA_TOKEN_ATTR_RSTRIP)) {
+            continue;
+        }
+        if (z6_special_overlap(*special_pieces, old_part.text, pos) ||
+            z6_special_overlap(*special_pieces, new_text, pos)) {
+            continue;
+        }
+
+        llama_tokens suffix = common_tokenize(vocab, new_text.substr(pos.byte_begin), false, true);
+        if (suffix.empty() || suffix.front() != old_part.tokens[pos.token_index]) {
+            continue;
+        }
+
+        llama_tokens result;
+        result.reserve(pos.token_index + suffix.size());
+        result.insert(result.end(), old_part.tokens.begin(), old_part.tokens.begin() + pos.token_index + 1);
+        result.insert(result.end(), suffix.begin() + 1, suffix.end());
+        out = std::move(result);
+        reused = pos.token_index + 1;
+        return true;
+    }
+    return false;
+}
+
+llama_tokens z6_tokenize_text_parts(
+        const llama_vocab * vocab,
+        const std::vector<z6_text_input> & inputs) {
+    auto old_state = z6_text_cache_snapshot(vocab);
+    auto new_state = std::make_shared<z6_text_cache_state>();
+    new_state->vocab = vocab;
+
+    llama_tokens output;
+    if (old_state) {
+        output.reserve(old_state->n_tokens);
+    }
+    size_t reused = 0;
+    bool used = false;
+    std::unordered_map<std::string_view, z6_text_part_ptr> exact_parts[2];
+    bool exact_map_ready = false;
+
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const std::string & text = *inputs[i].text;
+        z6_text_part_ptr exact;
+        if (old_state) {
+            if (i < old_state->parts.size() && old_state->parts[i]->parse_special == inputs[i].parse_special &&
+                old_state->parts[i]->text == text) {
+                exact = old_state->parts[i];
+            } else {
+                if (!exact_map_ready) {
+                    for (const auto & candidate : old_state->parts) {
+                        exact_parts[candidate->parse_special ? 1 : 0].emplace(std::string_view(candidate->text), candidate);
+                    }
+                    exact_map_ready = true;
+                }
+                auto & map = exact_parts[inputs[i].parse_special ? 1 : 0];
+                const auto it = map.find(std::string_view(text));
+                if (it != map.end()) {
+                    exact = it->second;
+                }
+            }
+        }
+
+        if (exact) {
+            new_state->parts.push_back(exact);
+            output.insert(output.end(), exact->tokens.begin(), exact->tokens.end());
+            reused += exact->tokens.size();
+            used = true;
+            continue;
+        }
+
+        llama_tokens tokens;
+        size_t part_reused = 0;
+        bool prefix_reused = false;
+        if (old_state && i < old_state->parts.size() && old_state->parts[i]->parse_special == inputs[i].parse_special) {
+            prefix_reused = z6_prefix_tokenize(vocab, *old_state->parts[i], text, tokens, part_reused);
+        }
+        if (!prefix_reused) {
+            tokens = common_tokenize(vocab, text, false, inputs[i].parse_special);
+        }
+
+        auto part = std::make_shared<z6_text_part>();
+        part->text = text;
+        part->parse_special = inputs[i].parse_special;
+        part->tokens = std::move(tokens);
+        output.insert(output.end(), part->tokens.begin(), part->tokens.end());
+        new_state->parts.push_back(std::move(part));
+        reused += part_reused;
+        used |= prefix_reused;
+    }
+
+    new_state->n_tokens = output.size();
+    z6_text_cache_store(std::move(new_state));
+    SRV_DBG("Z6 (L111): reused %zu of %zu tokens\n", reused, output.size());
+    static std::atomic<bool> logged{false};
+    if (used && !logged.exchange(true)) {
+        SRV_INF("%s", "Z6 (L111): text tail cache path used\n");
+    }
+    return output;
+}
+
+} // namespace
+
 server_tokens tokenize_chat_prompt(
         const llama_vocab * vocab,
         mtmd_context * mctx,
@@ -1157,11 +1437,29 @@ server_tokens tokenize_chat_prompt(
         const std::vector<raw_buffer> & files,
         bool chat_input_special,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
+        bool is_placeholder,
+        const llama_model * model) {
     // with chat_input_special, the whole prompt is one template part
     const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
 
+    const bool use_z6_text_cache = z6_text_cache_enabled();
     if (mctx == nullptr) {
+        if (use_z6_text_cache) {
+            std::vector<z6_text_input> inputs;
+            inputs.reserve(prompt.parts.size());
+            for (const auto & part : prompt.parts) {
+                inputs.push_back({ &part.text, !part.is_input() });
+            }
+            llama_tokens tokens = z6_tokenize_text_parts(vocab, inputs);
+            if (llama_vocab_get_add_bos(vocab)) {
+                tokens.insert(tokens.begin(), llama_vocab_bos(vocab));
+            }
+            if (llama_vocab_get_add_eos(vocab)) {
+                tokens.push_back(llama_vocab_eos(vocab));
+            }
+            return server_tokens(tokens, false);
+        }
+
         // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
         llama_tokens tokens;
         if (llama_vocab_get_add_bos(vocab)) {
@@ -1206,6 +1504,29 @@ server_tokens tokenize_chat_prompt(
     const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
     if (n_media != files.size()) {
         throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+
+    if (use_z6_text_cache && files.empty() && model != nullptr) {
+        std::vector<z6_text_input> inputs;
+        inputs.reserve(segs.size());
+        for (const auto & seg : segs) {
+            inputs.push_back({ &seg.text, !seg.is_input });
+        }
+        llama_tokens tokens = z6_tokenize_text_parts(vocab, inputs);
+
+        llama_token first = LLAMA_TOKEN_NULL;
+        if (llama_model_has_encoder(model) && llama_model_has_decoder(model)) {
+            first = llama_model_decoder_start_token(model);
+        } else if (llama_vocab_get_add_bos(vocab)) {
+            first = llama_vocab_bos(vocab);
+        }
+        if (first != LLAMA_TOKEN_NULL) {
+            tokens.insert(tokens.begin(), first);
+        }
+        if (llama_vocab_get_add_eos(vocab)) {
+            tokens.push_back(llama_vocab_eos(vocab));
+        }
+        return server_tokens(tokens, true);
     }
 
     // these will be freed upon going out of scope
