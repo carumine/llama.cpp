@@ -750,7 +750,7 @@ static bool common_sampler_z6_costo_fisso_enabled() {
 
 // Z6 (L110): replay only the history that can affect the next token.
 bool common_sampler_replay_prompt(struct common_sampler * gsmpl, const llama_tokens & tokens, size_t & n_replayed) {
-    if (!gsmpl || !common_sampler_z6_costo_fisso_enabled() || gsmpl->anticopia || gsmpl->params.backend_sampling) {
+    if (!gsmpl || !common_sampler_z6_costo_fisso_enabled() || gsmpl->params.backend_sampling) {
         return false;
     }
 
@@ -777,19 +777,24 @@ bool common_sampler_replay_prompt(struct common_sampler * gsmpl, const llama_tok
         LOG_INF("Z6 (L110): short prompt sampler replay, window = %zu\n", window);
     });
 
-    std::vector<llama_token> replay;
-    replay.reserve(std::min(window, tokens.size()));
-    for (size_t i = tokens.size(); i > 0 && replay.size() < window; ) {
-        const llama_token id = tokens[--i];
-        if (id != LLAMA_TOKEN_NULL) {
-            replay.push_back(id);
+    size_t first = tokens.size();
+    n_replayed = 0;
+    while (first > 0 && n_replayed < window) {
+        n_replayed += tokens[--first] != LLAMA_TOKEN_NULL;
+    }
+    // the guard against copied reasoning looks at the reasoning of the whole prompt
+    if (gsmpl->anticopia) {
+        for (size_t i = 0; i < first; ++i) {
+            if (tokens[i] != LLAMA_TOKEN_NULL) {
+                gsmpl->anticopia->accetta_prompt(tokens[i]);
+            }
         }
     }
-    std::reverse(replay.begin(), replay.end());
-    for (const llama_token id : replay) {
-        common_sampler_accept(gsmpl, id, false);
+    for (size_t i = first; i < tokens.size(); ++i) {
+        if (tokens[i] != LLAMA_TOKEN_NULL) {
+            common_sampler_accept(gsmpl, tokens[i], false);
+        }
     }
-    n_replayed = replay.size();
     return true;
 }
 

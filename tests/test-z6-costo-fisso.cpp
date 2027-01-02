@@ -331,7 +331,7 @@ bool compare_samplers(common_sampler * full, common_sampler * short_replay, int 
     llama_sampler_apply(common_sampler_get(full), &a_p);
     llama_sampler_apply(common_sampler_get(short_replay), &b_p);
     if (a_p.selected != b_p.selected) {
-        std::fprintf(stderr, "sampler selected token differs: %d vs %d\n", a_p.selected, b_p.selected);
+        std::fprintf(stderr, "sampler selected token differs: %lld vs %lld\n", (long long) a_p.selected, (long long) b_p.selected);
         return false;
     }
     for (size_t i = 0; i < a.size(); ++i) {
@@ -457,7 +457,7 @@ int test_sampler(const char * vocab_file) {
         for (const size_t n : { (size_t) 10, (size_t) 1000, (size_t) 300000 }) {
             const auto tokens = make_prompt(n, n_vocab, (uint32_t) n + 77);
             ok = check_sampler_case(full.get(), short_replay.get(), tokens, n_vocab, enabled, "standard") && ok;
-            ok = check_sampler_case(anti_full.get(), anti_short.get(), tokens, n_vocab, false, "anticopia") && ok;
+            ok = check_sampler_case(anti_full.get(), anti_short.get(), tokens, n_vocab, enabled, "anticopia") && ok;
         }
         const auto fallback_tokens = make_prompt(1000, n_vocab, 5001);
         ok = check_fallback_case(negative_penalty.get(), fallback_tokens, n_vocab, "negative-penalties") && ok;

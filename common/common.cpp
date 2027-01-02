@@ -3020,7 +3020,7 @@ void * common_state_pool_allocate(size_t n) {
         std::lock_guard<std::mutex> lock(pool.mutex);
         size_t best = pool.free.size();
         for (size_t i = 0; i < pool.free.size(); ++i) {
-            if (pool.free[i]->size >= n &&
+            if (pool.free[i]->size >= n && pool.free[i]->size/2 <= n &&
                     (best == pool.free.size() || pool.free[i]->size < pool.free[best]->size)) {
                 best = i;
             }
@@ -3063,13 +3063,11 @@ void common_state_pool_deallocate(void * p, size_t n) {
     {
         std::lock_guard<std::mutex> lock(pool.mutex);
         const auto it = pool.active.find(p);
-        if (it == pool.active.end()) {
-            return;
-        }
+        GGML_ASSERT(it != pool.active.end());
         auto * block = it->second;
         pool.active.erase(it);
-        // Z6 (L110): at most four released blocks, including fallback allocations.
-        if (!block->retired && pool.free.size() < 4) {
+        // Z6 (L110): as many released blocks as the checkpoints of a slot (32 by default), so that a new chat finds them ready.
+        if (!block->retired && pool.free.size() < 32) {
             try {
                 pool.free.push_back(block);
             } catch (...) {

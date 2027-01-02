@@ -538,11 +538,18 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
-        size_t n_replayed = 0;
-        if (common_sampler_replay_prompt(smpl.get(), prompt.tokens.get_tokens(), n_replayed)) {
-            SLT_TRC(*this, "init sampler, took %0.2f ms, tokens: text = %zu, total = %zu, replay = %zu\n",
-                    (ggml_time_us() - t_start) / 1000.0, n_replayed, prompt.tokens.size(), n_replayed);
-            return;
+        // Z6 (L110): one token at a time, get_tokens() does not accept a prompt with images
+        if (common_state_pool_enabled()) {
+            llama_tokens text(prompt.tokens.size());
+            for (size_t i = 0; i < text.size(); ++i) {
+                text[i] = prompt.tokens[i];
+            }
+            size_t n_replayed = 0;
+            if (common_sampler_replay_prompt(smpl.get(), text, n_replayed)) {
+                SLT_TRC(*this, "init sampler, took %0.2f ms, tokens: total = %zu, replay = %zu\n",
+                        (ggml_time_us() - t_start) / 1000.0, text.size(), n_replayed);
+                return;
+            }
         }
 
         int n_text = 0;

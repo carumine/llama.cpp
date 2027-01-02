@@ -1391,6 +1391,10 @@ struct common_no_init_allocator : std::allocator<T> {
 };
 
 bool common_state_pool_enabled();
+// Z6 (L110): only blocks of the size of a checkpoint, not small data nor a whole saved state (GiBs of pinned memory)
+inline bool common_state_pool_takes(size_t n) {
+    return n >= 1024*1024 && n <= 256*1024*1024 && common_state_pool_enabled();
+}
 void * common_state_pool_allocate(size_t n);
 void common_state_pool_deallocate(void * p, size_t n);
 
@@ -1403,7 +1407,7 @@ struct common_state_allocator : common_no_init_allocator<T> {
 
     T * allocate(size_t n) {
         if constexpr (std::is_same<T, uint8_t>::value) {
-            if (common_state_pool_enabled()) {
+            if (common_state_pool_takes(n)) {
                 return static_cast<T *>(common_state_pool_allocate(n));
             }
         }
@@ -1412,7 +1416,7 @@ struct common_state_allocator : common_no_init_allocator<T> {
 
     void deallocate(T * p, size_t n) {
         if constexpr (std::is_same<T, uint8_t>::value) {
-            if (common_state_pool_enabled()) {
+            if (common_state_pool_takes(n)) {
                 common_state_pool_deallocate(p, n);
                 return;
             }
