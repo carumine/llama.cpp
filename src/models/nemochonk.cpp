@@ -1158,6 +1158,119 @@ struct z6_gdp_step {
     }
 };
 
+// Z6 (L100): LLAMA_Z6_GDP_LETTURA=1: prepare the inputs of the delta net without joining the three products.
+struct z6_gdp_read {
+    static constexpr int64_t d = 128;
+    static constexpr int64_t v = 64;
+    static constexpr int64_t r = 3;
+    static constexpr int64_t conv = 4;
+
+    struct {
+        int64_t hist;
+        int32_t state_stride, cols_stride;
+        int32_t first, n_dst;
+        int32_t n_tokens, n_heads;
+    } params = {};
+
+    ggml_tensor * op = nullptr;
+
+    static bool enabled() {
+        static const bool on = [] {
+            const char * env = getenv("LLAMA_Z6_GDP_LETTURA");
+            return env != nullptr && strcmp(env, "1") == 0;
+        }();
+        return on;
+    }
+
+    bool init(const llama_model & model, const llama_cparams & cparams, const llama_ubatch & ubatch, const llm_graph_input_rs * inp, int il) {
+        const auto & hparams = model.hparams;
+        const auto & l = model.layers[il];
+        const int64_t t = ubatch.n_seq_tokens;
+        const int64_t s = ubatch.n_seqs;
+        const int64_t n_h = hparams.ssm_n_group;
+        const int64_t channels = l.ssm_conv1d->ne[1];
+        const int64_t n_hist = conv - 1 + (int64_t) cparams.n_rs_seq + 1;
+        auto * state = inp->mctx->get_r_l(il);
+        auto * cols = inp->rep_cols_r;
+        if (!enabled() || cparams.cb_eval != nullptr || !cparams.rs_replay || !inp->has_rep || !inp->rs_in_place || inp->rs_z >= 0 ||
+                t <= 4 || s <= 0 || hparams.ssm_d_state != d || hparams.ssm_d_inner != v*n_h ||
+                hparams.ssm_householder_count != r || hparams.ssm_d_conv != conv || state == nullptr || cols == nullptr ||
+                state->type != GGML_TYPE_F32 || cols->type != GGML_TYPE_I32 || state->data == nullptr || cols->data == nullptr ||
+                l.ssm_conv1d->type != GGML_TYPE_F32 || l.ssm_conv1d->ne[0] != conv || l.ssm_conv1d->ne[1] != channels ||
+                !z6_hc_steps::same_device({ l.ssm_conv1d, l.wq, l.wk, l.wv, state, cols }) ||
+                state->ne[0] != channels*n_hist || state->ne[1] < inp->mctx->get_head() + s ||
+                cols->ne[0] != conv - 1 || cols->ne[1] != s || state->nb[0] != sizeof(float) || cols->nb[0] != sizeof(int32_t) ||
+                state->nb[1]%(4*sizeof(float)) != 0 || state->nb[1]/sizeof(float) > INT32_MAX || cols->nb[1]/sizeof(int32_t) > INT32_MAX) {
+            return false;
+        }
+        const bool keep = t >= 2 && t <= (int64_t) cparams.n_rs_seq + 1;
+        const int64_t n_dst = keep ? conv - 1 + t : conv - 1;
+        const int64_t first = conv - 1 + t - n_dst;
+        if (n_dst > n_hist || first < 0 || first + n_dst > conv - 1 + t) {
+            return false;
+        }
+        params.hist = (int64_t) (intptr_t) ((const char *) state->data + inp->mctx->get_head()*state->nb[1]);
+        params.state_stride = (int32_t) (state->nb[1]/sizeof(float));
+        params.cols_stride = (int32_t) (cols->nb[1]/sizeof(int32_t));
+        params.first = (int32_t) first;
+        params.n_dst = (int32_t) n_dst;
+        params.n_tokens = (int32_t) t;
+        params.n_heads = (int32_t) n_h;
+
+        // Check the op with a small graph; the real output can be large and is not needed for the capability check.
+        ggml_init_params ip = { ggml_tensor_overhead()*16, nullptr, true };
+        ggml_context_ptr ctx { ggml_init(ip) };
+        if (!ctx) {
+            return false;
+        }
+        auto * wq = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_h*d, 1);
+        auto * wk = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_h*d*r, 1);
+        auto * wv = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_h*v*r, 1);
+        auto * state_probe = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, channels*n_hist, 1);
+        auto * cols_probe = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, conv - 1, 1);
+        const auto saved = params;
+        params.n_tokens = 1;
+        params.first = 1;
+        params.n_dst = conv - 1;
+        build(ctx.get(), l, wq, wk, wv, state_probe, cols_probe);
+        const bool supported = ggml_backend_dev_supports_op(z6_hc_steps::device(l.ssm_conv1d), op);
+        params = saved;
+        return supported;
+    }
+
+    std::array<ggml_tensor *, 3> build(ggml_context * ctx, const llama_layer & l, ggml_tensor * wq, ggml_tensor * wk,
+            ggml_tensor * wv, ggml_tensor * state, ggml_tensor * cols) {
+        const int64_t n_h = params.n_heads;
+        const int64_t part = d*n_h*r*params.n_tokens;
+        const int64_t n_out = 3*part*cols->ne[1];
+        ggml_tensor * args[] = { wq, wk, wv, l.ssm_conv1d, state, cols };
+        op = ggml_custom_4d(ctx, GGML_TYPE_F32, n_out, 1, 1, 1, args, (int) std::size(args), nullptr, 1,
+                const_cast<char *>("ggml_internal_gdp_read"));
+        static_assert(sizeof(params) == GGML_MAX_OP_PARAMS - GGML_INTERNAL_OP_PARAMS*sizeof(int32_t), "the params of an internal op");
+        memcpy(&op->op_params[GGML_INTERNAL_OP_PARAMS], &params, sizeof(params));
+        const auto view = [&](int64_t offset) {
+            return ggml_view_4d(ctx, op, d, n_h, (int64_t) params.n_tokens*r, cols->ne[1],
+                    d*sizeof(float), d*n_h*sizeof(float), part*sizeof(float), offset*sizeof(float));
+        };
+        return { view(0), view(part*cols->ne[1]), view(2*part*cols->ne[1]) };
+    }
+};
+
+// Z6 (L100): close the delta-net output without the separate copy, gate, norm and scale ops.
+struct z6_gdp_close {
+    ggml_tensor * op = nullptr;
+
+    ggml_tensor * build(ggml_context * ctx, ggml_tensor * x, ggml_tensor * wg, ggml_tensor * norm, float eps) {
+        const int64_t n_h = x->ne[1];
+        const int64_t n = x->ne[2];
+        ggml_tensor * args[] = { x, wg, norm };
+        op = ggml_custom_4d(ctx, GGML_TYPE_F32, z6_gdp_read::v*n_h*n, 1, 1, 1, args, 3, nullptr, 1,
+                const_cast<char *>("ggml_internal_gdp_close"));
+        memcpy(&op->op_params[GGML_INTERNAL_OP_PARAMS], &eps, sizeof(eps));
+        return ggml_view_2d(ctx, op, z6_gdp_read::v*n_h, n, z6_gdp_read::v*n_h*sizeof(float), 0);
+    }
+};
+
 ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
     const int64_t h = hparams.ssm_n_group;
@@ -1197,6 +1310,50 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * wq = !joined.empty() ? nullptr   : z6_products::get(*this, l.wq, x);
     auto * wv = !joined.empty() ? nullptr   : z6_products::get(*this, w_v,  x);
     auto * wg = !joined.empty() ? joined[1] : z6_products::get(*this, l.wg, x);
+
+    z6_gdp_read read; // Z6 (L100)
+    const bool read_op = !one_op && !peer && joined.empty() && read.init(model, cparams, ubatch, inp, il);
+    if (read_op) {
+        static bool announced = false;
+        if (!announced) {
+            LLAMA_LOG_INFO("Z6: LLAMA_Z6_GDP_LETTURA=1, the delta-net inputs are prepared without joining q, k and v\n");
+            announced = true;
+        }
+        auto * wk = z6_products::get(*this, l.wk, x);
+        auto prepared = read.build(ctx0, l, wq, wk, wv, inp->mctx->get_r_l(il), inp->rep_cols_r);
+        // these inputs are set even if no op reads them
+        ggml_build_forward_expand(gf, inp->s_copy);
+        ggml_build_forward_expand(gf, inp->rep_n);
+        ggml_build_forward_expand(gf, inp->rep_cols_r);
+        ggml_build_forward_expand(gf, read.op);
+        cb(read.op, "z6_gdp_read", il);
+
+        g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
+        auto * states = inp->mctx->get_s_l(il);
+        auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+        z6_gdn_packed = t >= 64; // Z6 (L98): keep decode on the generic kernel
+        auto * out = build_recurrent_attn(inp, states,
+                prepared[0], prepared[1], prepared[2],
+                ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
+                ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+        out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+        z6_gdp_close close;
+        auto * closed = close.build(ctx0, out, wg, l.ssm_norm, hparams.f_norm_rms_eps);
+        const bool close_op = closed != nullptr && z6_hc_steps::same_device({ l.ssm_conv1d, wg, l.ssm_norm }) &&
+            ggml_backend_dev_supports_op(z6_hc_steps::device(l.ssm_conv1d), close.op);
+        if (close_op) {
+            ggml_build_forward_expand(gf, closed);
+            cb(closed, "z6_gdp_close", il);
+            out = closed;
+        } else {
+            out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
+            out = ggml_mul(ctx0, out, ggml_silu(ctx0, wg));
+            out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
+            out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
+        }
+        return build_lora_mm(l.wo, out);
+    }
+
     ggml_tensor * qkv = nullptr;
     if (!joined.empty()) {
         qkv = joined[0];

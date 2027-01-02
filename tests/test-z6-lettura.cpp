@@ -1,7 +1,8 @@
-// Z6 (L95): indexer pick with many tokens, against a host reference
+// Z6 (L95, L100): indexer pick and delta-net reading tests against separate graph operations
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-alloc.h"
 #include "ggml-cpu.h"
 
 #include <algorithm>
@@ -563,7 +564,548 @@ static int delta_main(int argc, char ** argv) {
     return failures == 0 ? 0 : 1;
 }
 
+// Z6 (L100): preparation of the delta-net inputs, against the separate ops of the original graph
+static constexpr int GDP_D = 128;
+static constexpr int GDP_V = 64;
+static constexpr int GDP_R = 3;
+static constexpr int GDP_CONV = 4;
+
+struct test_gdp_read_params {
+    int64_t hist;
+    int32_t state_stride, cols_stride;
+    int32_t first, n_dst;
+    int32_t n_tokens, n_heads;
+};
+static_assert(sizeof(test_gdp_read_params) == 8*sizeof(int32_t), "internal op params");
+
+struct test_gdp_read_data {
+    int t, s, heads, n_rs_seq, head;
+    int64_t channels, n_hist, rows, total;
+    std::vector<float> wq, wk, wv, conv, state;
+    std::vector<int32_t> cols;
+};
+
+static test_gdp_read_data make_gdp_read_data(int t, int s, int heads, int n_rs_seq) {
+    test_gdp_read_data d;
+    d.t = t;
+    d.s = s;
+    d.heads = heads;
+    d.n_rs_seq = n_rs_seq;
+    d.head = 1;
+    d.channels = (int64_t) heads*(GDP_D + GDP_R*(GDP_D + GDP_V));
+    d.n_hist = GDP_CONV - 1 + (int64_t) n_rs_seq + 1;
+    d.rows = s + 2;
+    d.total = (int64_t) t*s;
+    d.wq.resize(GDP_D*heads*d.total);
+    d.wk.resize(GDP_D*heads*GDP_R*d.total);
+    d.wv.resize(GDP_V*heads*GDP_R*d.total);
+    d.conv.resize(GDP_CONV*d.channels);
+    d.state.resize(d.channels*d.n_hist*d.rows);
+    d.cols.resize((GDP_CONV - 1)*s);
+    std::mt19937 rng(0x6c100 + t*17 + s*31 + heads);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    for (float & x : d.wq) x = dist(rng);
+    for (float & x : d.wk) x = dist(rng);
+    for (float & x : d.wv) x = dist(rng);
+    for (float & x : d.conv) x = dist(rng);
+    for (float & x : d.state) x = dist(rng);
+    for (int seq = 0; seq < s; ++seq) {
+        const int start = (2*seq + 1)%(d.n_hist - 2);
+        for (int j = 0; j < GDP_CONV - 1; ++j) {
+            d.cols[seq*(GDP_CONV - 1) + j] = start + j;
+        }
+    }
+    return d;
+}
+
+struct test_gdp_read_graph {
+    ggml_context * ctx = nullptr;
+    ggml_cgraph * gf = nullptr;
+    ggml_backend_buffer_t buffer = nullptr;
+    ggml_backend_buffer_t input_buffers[6] = {};
+    ggml_gallocr_t alloc = nullptr;
+    ggml_tensor * wq = nullptr, * wk = nullptr, * wv = nullptr, * conv = nullptr;
+    ggml_tensor * state = nullptr, * cols = nullptr;
+    ggml_tensor * op = nullptr, * q = nullptr, * k = nullptr, * v = nullptr;
+};
+
+static void mark_gdp_read_output(ggml_tensor * t) {
+    while (t->view_src != nullptr) t = t->view_src;
+    ggml_set_output(t);
+}
+
+static void free_gdp_read_graph(test_gdp_read_graph & g) {
+    if (g.alloc != nullptr) ggml_gallocr_free(g.alloc);
+    for (ggml_backend_buffer_t buffer : g.input_buffers) {
+        if (buffer != nullptr) ggml_backend_buffer_free(buffer);
+    }
+    if (g.buffer != nullptr) ggml_backend_buffer_free(g.buffer);
+    if (g.ctx != nullptr) ggml_free(g.ctx);
+}
+
+static bool init_gdp_read_graph(test_gdp_read_graph & g, ggml_backend_t backend, const test_gdp_read_data & d, bool new_op, bool use_gallocr = false) {
+    ggml_init_params params = { ggml_tensor_overhead()*128 + ggml_graph_overhead(), nullptr, true };
+    g.ctx = ggml_init(params);
+    if (g.ctx == nullptr) return false;
+    const int64_t t = d.t, s = d.s, h = d.heads, total = d.total;
+    const int64_t channels = d.channels, n_hist = d.n_hist;
+    g.wq = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, GDP_D*h, total);
+    g.wk = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, GDP_D*h*GDP_R, total);
+    g.wv = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, GDP_V*h*GDP_R, total);
+    g.conv = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, GDP_CONV, channels);
+    g.state = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, channels*n_hist, d.rows);
+    g.cols = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, GDP_CONV - 1, s);
+    g.gf = ggml_new_graph(g.ctx);
+
+    const bool keep = t >= 2 && t <= (int64_t) d.n_rs_seq + 1;
+    const int64_t n_dst = keep ? GDP_CONV - 1 + t : GDP_CONV - 1;
+    const int64_t first = GDP_CONV - 1 + t - n_dst;
+    if (new_op) {
+        const int64_t part = GDP_D*h*GDP_R*t;
+        const int64_t n_out = 3*part*s;
+        ggml_tensor * args[] = { g.wq, g.wk, g.wv, g.conv, g.state, g.cols };
+        g.op = ggml_custom_4d(g.ctx, GGML_TYPE_F32, n_out, 1, 1, 1, args, 6, nullptr, 1,
+                const_cast<char *>("ggml_internal_gdp_read"));
+        test_gdp_read_params p = {};
+        p.state_stride = (int32_t) (g.state->nb[1]/sizeof(float));
+        p.cols_stride = (int32_t) (g.cols->nb[1]/sizeof(int32_t));
+        p.first = (int32_t) first;
+        p.n_dst = (int32_t) n_dst;
+        p.n_tokens = (int32_t) t;
+        p.n_heads = (int32_t) h;
+        memcpy(&g.op->op_params[GGML_INTERNAL_OP_PARAMS], &p, sizeof(p));
+        const auto view = [&](int64_t offset) {
+            return ggml_view_4d(g.ctx, g.op, GDP_D, h, t*GDP_R, s,
+                    GDP_D*sizeof(float), GDP_D*h*sizeof(float), part*sizeof(float), offset*sizeof(float));
+        };
+        g.q = view(0);
+        g.k = view(part*s);
+        g.v = view(2*part*s);
+        ggml_build_forward_expand(g.gf, g.q);
+        ggml_build_forward_expand(g.gf, g.k);
+        ggml_build_forward_expand(g.gf, g.v);
+    } else {
+        ggml_tensor * rows = ggml_view_2d(g.ctx, g.state, channels*n_hist, s, g.state->nb[1], d.head*g.state->nb[1]);
+        ggml_tensor * hist = ggml_reshape_3d(g.ctx, rows, channels, n_hist, s);
+        ggml_tensor * win = ggml_get_rows(g.ctx, hist, g.cols);
+        ggml_tensor * qkv = ggml_concat(g.ctx, g.wq, g.wk, 0);
+        qkv = ggml_concat(g.ctx, qkv, g.wv, 0);
+        ggml_tensor * x = ggml_reshape_3d(g.ctx, qkv, channels, t, s);
+        ggml_tensor * cat = ggml_concat(g.ctx, win, x, 1);
+        ggml_tensor * conv_input = ggml_cont(g.ctx, ggml_transpose(g.ctx, cat));
+        ggml_tensor * tail = ggml_view_3d(g.ctx, cat, channels, n_dst, s,
+                cat->nb[1], cat->nb[2], (GDP_CONV - 1 + t - n_dst)*cat->nb[1]);
+        ggml_tensor * hist_all = ggml_reshape_3d(g.ctx, g.state, channels, n_hist, d.rows);
+        ggml_tensor * hist_dst = ggml_view_3d(g.ctx, hist_all, channels, n_dst, s,
+                hist_all->nb[1], hist_all->nb[2], d.head*hist_all->nb[2]);
+        ggml_tensor * store = ggml_cpy(g.ctx, tail, hist_dst);
+        ggml_build_forward_expand(g.gf, store);
+        ggml_tensor * mixed = ggml_silu(g.ctx, ggml_ssm_conv(g.ctx, conv_input, g.conv));
+        const auto part = [&](int64_t offset, int64_t width, int64_t steps) {
+            return ggml_view_4d(g.ctx, mixed, width, h, steps, total,
+                    width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
+        };
+        g.q = ggml_scale(g.ctx, ggml_rms_norm(g.ctx, part(0, GDP_D, 1), 1e-6f/GDP_D), 1.0f/sqrtf((float) GDP_D));
+        g.k = ggml_scale(g.ctx, ggml_rms_norm(g.ctx, part(h*GDP_D, GDP_D, GDP_R), 1e-6f/GDP_D), 1.0f/sqrtf((float) GDP_D));
+        g.v = part(h*GDP_D*(1 + GDP_R), GDP_V, GDP_R);
+        g.q = ggml_pad_ext(g.ctx, g.q, 0, 0, 0, 0, GDP_R - 1, 0, 0, 0);
+        g.v = ggml_pad(g.ctx, g.v, GDP_D - GDP_V, 0, 0, 0);
+        g.q = ggml_reshape_4d(g.ctx, g.q, GDP_D, h, t*GDP_R, s);
+        g.k = ggml_reshape_4d(g.ctx, g.k, GDP_D, h, t*GDP_R, s);
+        g.v = ggml_reshape_4d(g.ctx, g.v, GDP_D, h, t*GDP_R, s);
+        ggml_build_forward_expand(g.gf, g.q);
+        ggml_build_forward_expand(g.gf, g.k);
+        ggml_build_forward_expand(g.gf, g.v);
+    }
+
+    for (ggml_tensor * input : { g.wq, g.wk, g.wv, g.conv, g.state, g.cols }) {
+        ggml_set_input(input);
+    }
+    for (ggml_tensor * output : { g.q, g.k, g.v, g.state }) {
+        mark_gdp_read_output(output);
+    }
+    if (new_op) {
+        mark_gdp_read_output(g.op);
+    }
+    if (use_gallocr) {
+        ggml_tensor * inputs[6] = { g.wq, g.wk, g.wv, g.conv, g.state, g.cols };
+        for (int i = 0; i < 6; ++i) {
+            g.input_buffers[i] = ggml_backend_alloc_buffer(backend, ggml_nbytes(inputs[i]));
+            if (g.input_buffers[i] == nullptr ||
+                    ggml_backend_tensor_alloc(g.input_buffers[i], inputs[i], ggml_backend_buffer_get_base(g.input_buffers[i])) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+        }
+        g.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        if (g.alloc == nullptr || !ggml_gallocr_alloc_graph(g.alloc, g.gf)) return false;
+    } else {
+        g.buffer = ggml_backend_alloc_ctx_tensors(g.ctx, backend);
+        if (g.buffer == nullptr) return false;
+    }
+    if (new_op) {
+        test_gdp_read_params p;
+        memcpy(&p, &g.op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(p));
+        p.hist = (int64_t) (intptr_t) ((const char *) g.state->data + d.head*g.state->nb[1]);
+        memcpy(&g.op->op_params[GGML_INTERNAL_OP_PARAMS], &p, sizeof(p));
+    }
+    ggml_backend_tensor_set(g.wq, d.wq.data(), 0, ggml_nbytes(g.wq));
+    ggml_backend_tensor_set(g.wk, d.wk.data(), 0, ggml_nbytes(g.wk));
+    ggml_backend_tensor_set(g.wv, d.wv.data(), 0, ggml_nbytes(g.wv));
+    ggml_backend_tensor_set(g.conv, d.conv.data(), 0, ggml_nbytes(g.conv));
+    ggml_backend_tensor_set(g.state, d.state.data(), 0, ggml_nbytes(g.state));
+    ggml_backend_tensor_set(g.cols, d.cols.data(), 0, ggml_nbytes(g.cols));
+    return true;
+}
+
+static bool compute_gdp_read_graph(test_gdp_read_graph & g, ggml_backend_t backend) {
+    if (ggml_backend_graph_compute(backend, g.gf) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_synchronize(backend);
+    return true;
+}
+
+static int different_gdp_read_values(const ggml_tensor * a, const ggml_tensor * b, ggml_backend_t backend, double & max_abs) {
+    const int64_t n = ggml_nelements(a);
+    std::vector<float> x(n), y(n);
+    ggml_backend_tensor_get(a, x.data(), 0, n*sizeof(float));
+    ggml_backend_tensor_get(b, y.data(), 0, n*sizeof(float));
+    int different = 0;
+    max_abs = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (memcmp(&x[i], &y[i], sizeof(float)) != 0) {
+            ++different;
+            max_abs = std::max(max_abs, (double) std::fabs(x[i] - y[i]));
+        }
+    }
+    GGML_UNUSED(backend);
+    return different;
+}
+
+static double time_gdp_read_graph(test_gdp_read_graph & g, ggml_backend_t backend, int runs) {
+    std::vector<double> samples;
+    for (int i = 0; i < runs + 2; ++i) {
+        const auto begin = std::chrono::steady_clock::now();
+        if (!compute_gdp_read_graph(g, backend)) return -1.0;
+        const auto end = std::chrono::steady_clock::now();
+        if (i >= 2) samples.push_back(std::chrono::duration<double, std::milli>(end - begin).count());
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size()/2];
+}
+
+static bool gdp_read_case(ggml_backend_t backend, ggml_backend_dev_t dev, int t, int s, int heads, int n_rs_seq,
+        bool benchmark, int runs) {
+    test_gdp_read_data d = make_gdp_read_data(t, s, heads, n_rs_seq);
+    if (benchmark) {
+        test_gdp_read_graph graph;
+        if (!init_gdp_read_graph(graph, backend, d, false, true)) {
+            free_gdp_read_graph(graph);
+            return false;
+        }
+        size_t free_bytes = 0, total_bytes = 0;
+        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+        const double old_used = graph.alloc != nullptr ? ggml_gallocr_get_buffer_size(graph.alloc, 0)/1048576.0
+            : graph.buffer != nullptr ? ggml_backend_buffer_get_size(graph.buffer)/1048576.0 : 0.0;
+        const double old_ms = time_gdp_read_graph(graph, backend, runs);
+        free_gdp_read_graph(graph);
+        if (!init_gdp_read_graph(graph, backend, d, true, true)) {
+            free_gdp_read_graph(graph);
+            return false;
+        }
+        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+        const double new_used = graph.alloc != nullptr ? ggml_gallocr_get_buffer_size(graph.alloc, 0)/1048576.0
+            : graph.buffer != nullptr ? ggml_backend_buffer_get_size(graph.buffer)/1048576.0 : 0.0;
+        if (!ggml_backend_supports_op(backend, graph.op)) {
+            std::printf("gdp read unsupported t=%d s=%d heads=%d\n", t, s, heads);
+            free_gdp_read_graph(graph);
+            return false;
+        }
+        const double new_ms = time_gdp_read_graph(graph, backend, runs);
+        free_gdp_read_graph(graph);
+        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+        std::printf("gdp read benchmark t=%d s=%d heads=%d old_ms=%.3f new_ms=%.3f runs=%d old_buffer_MiB=%.2f new_buffer_MiB=%.2f free_MiB=%.2f\n",
+                t, s, heads, old_ms, new_ms, runs, old_used, new_used, free_bytes/1048576.0);
+        return old_ms >= 0.0 && new_ms >= 0.0;
+    }
+
+    test_gdp_read_graph old_graph, new_graph;
+    const bool use_gallocr = getenv("Z6_GALLOCR") != nullptr;
+    if (!init_gdp_read_graph(old_graph, backend, d, false, use_gallocr) || !init_gdp_read_graph(new_graph, backend, d, true, use_gallocr)) {
+        free_gdp_read_graph(old_graph);
+        free_gdp_read_graph(new_graph);
+        return false;
+    }
+    if (!ggml_backend_supports_op(backend, new_graph.op)) {
+        std::printf("gdp read unsupported t=%d s=%d heads=%d\n", t, s, heads);
+        free_gdp_read_graph(old_graph);
+        free_gdp_read_graph(new_graph);
+        return false;
+    }
+    bool ok = compute_gdp_read_graph(old_graph, backend) && compute_gdp_read_graph(new_graph, backend);
+    if (ok) {
+        double max_q = 0.0, max_k = 0.0, max_v = 0.0, max_state = 0.0;
+        const int dq = different_gdp_read_values(old_graph.q, new_graph.q, backend, max_q);
+        const int dk = different_gdp_read_values(old_graph.k, new_graph.k, backend, max_k);
+        const int dv = different_gdp_read_values(old_graph.v, new_graph.v, backend, max_v);
+        const int ds = different_gdp_read_values(old_graph.state, new_graph.state, backend, max_state);
+        const bool keep = t >= 2 && t <= n_rs_seq + 1;
+        std::printf("gdp read t=%d s=%d heads=%d keep=%d different q=%d k=%d v=%d state=%d max_abs=%.9g\n",
+                t, s, heads, keep, dq, dk, dv, ds, std::max({max_q, max_k, max_v, max_state}));
+        ok = dq == 0 && dk == 0 && dv == 0 && ds == 0;
+    }
+    free_gdp_read_graph(old_graph);
+    free_gdp_read_graph(new_graph);
+    return ok;
+}
+
+static int gdp_read_main(int argc, char ** argv) {
+    const bool benchmark = argc > 2 && std::strcmp(argv[2], "bench") == 0;
+    ggml_backend_load_all();
+    int failures = 0, runs = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        if (backend == nullptr) continue;
+        std::printf("%s\n", ggml_backend_dev_name(dev));
+        if (benchmark) {
+            if (argc < 4) return 2;
+            const int t = std::atoi(argv[3]);
+            const int n_runs = argc > 4 ? std::atoi(argv[4]) : 20;
+            if (t <= 4 || n_runs <= 0) return 2;
+            ++runs;
+            failures += !gdp_read_case(backend, dev, t, 1, 24, 2, true, n_runs);
+        } else {
+            std::vector<int> cases;
+            for (int j = 2; j < argc; ++j) cases.push_back(std::atoi(argv[j]));
+            if (cases.empty()) cases = { 5, 37, 511, 1000, 1024, 2048 };
+            for (int t : cases) {
+                const int n_seq = t == 5 || t == 1024 ? 2 : 1;
+                for (int seq = 1; seq <= n_seq; ++seq) {
+                    ++runs;
+                    failures += !gdp_read_case(backend, dev, t, seq, 2, t == 5 ? 4 : 2, false, 0);
+                }
+            }
+            if (cases.size() == 1 && cases[0] == 5) {
+                ++runs;
+                failures += !gdp_read_case(backend, dev, 5, 1, 2, 2, false, 0);
+            }
+        }
+        ggml_backend_free(backend);
+    }
+    std::printf("%d runs, %d failures\n", runs, failures);
+    return failures == 0 && runs > 0 ? 0 : 1;
+}
+
+// Z6 (L100): closing of the delta-net output, against the separate ops of the original graph
+struct test_gdp_close_data {
+    int t, s, heads;
+    int64_t total;
+    std::vector<float> gdn, wg, norm;
+};
+
+static test_gdp_close_data make_gdp_close_data(int t, int s, int heads) {
+    test_gdp_close_data d;
+    d.t = t;
+    d.s = s;
+    d.heads = heads;
+    d.total = (int64_t) t*s;
+    d.gdn.resize(GDP_D*heads*GDP_R*d.total);
+    d.wg.resize(GDP_V*heads*d.total);
+    d.norm.resize(GDP_V*heads);
+    std::mt19937 rng(0x6c200 + t*17 + s*31 + heads);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    for (float & x : d.gdn) x = dist(rng);
+    for (float & x : d.wg) x = dist(rng);
+    for (float & x : d.norm) x = dist(rng);
+    return d;
+}
+
+struct test_gdp_close_graph {
+    ggml_context * ctx = nullptr;
+    ggml_cgraph * gf = nullptr;
+    ggml_backend_buffer_t buffer = nullptr;
+    ggml_backend_buffer_t input_buffers[3] = {};
+    ggml_gallocr_t alloc = nullptr;
+    ggml_tensor * gdn = nullptr, * x = nullptr, * wg = nullptr, * norm = nullptr;
+    ggml_tensor * op = nullptr, * out = nullptr;
+};
+
+static void free_gdp_close_graph(test_gdp_close_graph & g) {
+    if (g.alloc != nullptr) ggml_gallocr_free(g.alloc);
+    for (ggml_backend_buffer_t buffer : g.input_buffers) {
+        if (buffer != nullptr) ggml_backend_buffer_free(buffer);
+    }
+    if (g.buffer != nullptr) ggml_backend_buffer_free(g.buffer);
+    if (g.ctx != nullptr) ggml_free(g.ctx);
+}
+
+static bool init_gdp_close_graph(test_gdp_close_graph & g, ggml_backend_t backend, const test_gdp_close_data & d, bool new_op,
+        bool use_gallocr = false) {
+    ggml_init_params params = { ggml_tensor_overhead()*128 + ggml_graph_overhead(), nullptr, true };
+    g.ctx = ggml_init(params);
+    if (g.ctx == nullptr) return false;
+    const int64_t t = d.t, s = d.s, h = d.heads, total = d.total;
+    g.gdn = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F32, GDP_D, h, GDP_R*t, s);
+    g.x = ggml_view_3d(g.ctx, g.gdn, GDP_V, h, total, g.gdn->nb[1], GDP_R*g.gdn->nb[2], (GDP_R - 1)*g.gdn->nb[2]);
+    g.wg = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, GDP_V*h, total);
+    g.norm = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, GDP_V*h);
+    g.gf = ggml_new_graph(g.ctx);
+    const float eps = 1e-6f;
+    if (new_op) {
+        ggml_tensor * args[] = { g.x, g.wg, g.norm };
+        g.op = ggml_custom_4d(g.ctx, GGML_TYPE_F32, GDP_V*h*total, 1, 1, 1, args, 3, nullptr, 1,
+                const_cast<char *>("ggml_internal_gdp_close"));
+        memcpy(&g.op->op_params[GGML_INTERNAL_OP_PARAMS], &eps, sizeof(eps));
+        g.out = ggml_view_2d(g.ctx, g.op, GDP_V*h, total, GDP_V*h*sizeof(float), 0);
+    } else {
+        auto * cont = ggml_cont_2d(g.ctx, g.x, GDP_V*h, total);
+        auto * gated = ggml_mul(g.ctx, cont, ggml_silu(g.ctx, g.wg));
+        auto * rms = ggml_rms_norm(g.ctx, ggml_reshape_3d(g.ctx, gated, GDP_V, h, total), eps);
+        g.out = ggml_mul(g.ctx, ggml_reshape_2d(g.ctx, rms, GDP_V*h, total), g.norm);
+    }
+    ggml_build_forward_expand(g.gf, g.out);
+    for (ggml_tensor * input : { g.gdn, g.wg, g.norm }) {
+        ggml_set_input(input);
+    }
+    mark_gdp_read_output(g.out);
+    if (use_gallocr) {
+        ggml_tensor * inputs[3] = { g.gdn, g.wg, g.norm };
+        for (int i = 0; i < 3; ++i) {
+            g.input_buffers[i] = ggml_backend_alloc_buffer(backend, ggml_nbytes(inputs[i]));
+            if (g.input_buffers[i] == nullptr ||
+                    ggml_backend_tensor_alloc(g.input_buffers[i], inputs[i], ggml_backend_buffer_get_base(g.input_buffers[i])) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+        }
+        g.alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        if (g.alloc == nullptr || !ggml_gallocr_alloc_graph(g.alloc, g.gf)) return false;
+    } else {
+        g.buffer = ggml_backend_alloc_ctx_tensors(g.ctx, backend);
+        if (g.buffer == nullptr) return false;
+    }
+    ggml_backend_tensor_set(g.gdn, d.gdn.data(), 0, ggml_nbytes(g.gdn));
+    ggml_backend_tensor_set(g.wg, d.wg.data(), 0, ggml_nbytes(g.wg));
+    ggml_backend_tensor_set(g.norm, d.norm.data(), 0, ggml_nbytes(g.norm));
+    return true;
+}
+
+static bool compute_gdp_close_graph(test_gdp_close_graph & g, ggml_backend_t backend) {
+    if (ggml_backend_graph_compute(backend, g.gf) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_synchronize(backend);
+    return true;
+}
+
+static double time_gdp_close_graph(test_gdp_close_graph & g, ggml_backend_t backend, int runs) {
+    std::vector<double> samples;
+    for (int i = 0; i < runs + 2; ++i) {
+        const auto begin = std::chrono::steady_clock::now();
+        if (!compute_gdp_close_graph(g, backend)) return -1.0;
+        const auto end = std::chrono::steady_clock::now();
+        if (i >= 2) samples.push_back(std::chrono::duration<double, std::milli>(end - begin).count());
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size()/2];
+}
+
+static bool gdp_close_case(ggml_backend_t backend, ggml_backend_dev_t dev, int t, int s, int heads, bool benchmark, int runs) {
+    test_gdp_close_data d = make_gdp_close_data(t, s, heads);
+    if (benchmark) {
+        test_gdp_close_graph graph;
+        if (!init_gdp_close_graph(graph, backend, d, false, true)) {
+            free_gdp_close_graph(graph);
+            return false;
+        }
+        const double old_used = graph.alloc != nullptr ? ggml_gallocr_get_buffer_size(graph.alloc, 0)/1048576.0 : 0.0;
+        const double old_ms = time_gdp_close_graph(graph, backend, runs);
+        free_gdp_close_graph(graph);
+        if (!init_gdp_close_graph(graph, backend, d, true, true)) {
+            free_gdp_close_graph(graph);
+            return false;
+        }
+        const double new_used = graph.alloc != nullptr ? ggml_gallocr_get_buffer_size(graph.alloc, 0)/1048576.0 : 0.0;
+        if (!ggml_backend_supports_op(backend, graph.op)) {
+            free_gdp_close_graph(graph);
+            return false;
+        }
+        const double new_ms = time_gdp_close_graph(graph, backend, runs);
+        free_gdp_close_graph(graph);
+        size_t free_bytes = 0, total_bytes = 0;
+        ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
+        std::printf("gdp close benchmark t=%d s=%d heads=%d old_ms=%.3f new_ms=%.3f runs=%d old_buffer_MiB=%.2f new_buffer_MiB=%.2f free_MiB=%.2f\n",
+                t, s, heads, old_ms, new_ms, runs, old_used, new_used, free_bytes/1048576.0);
+        return old_ms >= 0.0 && new_ms >= 0.0;
+    }
+
+    test_gdp_close_graph old_graph, new_graph;
+    const bool use_gallocr = getenv("Z6_GALLOCR") != nullptr;
+    if (!init_gdp_close_graph(old_graph, backend, d, false, use_gallocr) ||
+            !init_gdp_close_graph(new_graph, backend, d, true, use_gallocr)) {
+        free_gdp_close_graph(old_graph);
+        free_gdp_close_graph(new_graph);
+        return false;
+    }
+    if (!ggml_backend_supports_op(backend, new_graph.op)) {
+        std::printf("gdp close unsupported t=%d s=%d heads=%d\n", t, s, heads);
+        free_gdp_close_graph(old_graph);
+        free_gdp_close_graph(new_graph);
+        return false;
+    }
+    const bool old_ok = compute_gdp_close_graph(old_graph, backend);
+    const bool new_ok = old_ok && compute_gdp_close_graph(new_graph, backend);
+    bool ok = old_ok && new_ok;
+    if (ok) {
+        double max_abs = 0.0;
+        const int different = different_gdp_read_values(old_graph.out, new_graph.out, backend, max_abs);
+        std::printf("gdp close t=%d s=%d heads=%d different=%d max_abs=%.9g\n", t, s, heads, different, max_abs);
+        ok = different == 0;
+    }
+    free_gdp_close_graph(old_graph);
+    free_gdp_close_graph(new_graph);
+    return ok;
+}
+
+static int gdp_close_main(int argc, char ** argv) {
+    const bool benchmark = argc > 2 && std::strcmp(argv[2], "bench") == 0;
+    ggml_backend_load_all();
+    int failures = 0, runs = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        if (backend == nullptr) continue;
+        std::printf("%s\n", ggml_backend_dev_name(dev));
+        if (benchmark) {
+            if (argc < 4) return 2;
+            const int t = std::atoi(argv[3]);
+            const int n_runs = argc > 4 ? std::atoi(argv[4]) : 20;
+            if (t <= 0 || n_runs <= 0) return 2;
+            ++runs;
+            failures += !gdp_close_case(backend, dev, t, 1, 24, true, n_runs);
+        } else {
+            std::vector<int> cases;
+            for (int j = 2; j < argc; ++j) cases.push_back(std::atoi(argv[j]));
+            if (cases.empty()) cases = { 5, 37, 511, 1000, 1024, 2048 };
+            for (int t : cases) {
+                const int n_seq = t == 5 || t == 1024 ? 2 : 1;
+                for (int seq = 1; seq <= n_seq; ++seq) {
+                    ++runs;
+                    failures += !gdp_close_case(backend, dev, t, seq, 2, false, 0);
+                }
+            }
+        }
+        ggml_backend_free(backend);
+    }
+    std::printf("%d runs, %d failures\n", runs, failures);
+    return failures == 0 && runs > 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--gdp-close") == 0) {
+        return gdp_close_main(argc, argv);
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--gdp-read") == 0) {
+        return gdp_read_main(argc, argv);
+    }
     if (argc > 1 && (std::strcmp(argv[1], "--delta-hash") == 0 || std::strcmp(argv[1], "--delta-check") == 0 || std::strcmp(argv[1], "--delta-bench") == 0)) {
         return delta_main(argc, argv);
     }

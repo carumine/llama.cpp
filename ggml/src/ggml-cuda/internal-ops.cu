@@ -2578,6 +2578,8 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_token_rows",   ggml_cuda_internal_token_rows_supported,   ggml_cuda_internal_token_rows   },
     { "ggml_internal_draft_token",  ggml_cuda_internal_draft_token_supported,  ggml_cuda_internal_draft_token  },
     { "ggml_internal_gdp_step",     ggml_cuda_internal_gdp_step_supported,     ggml_cuda_internal_gdp_step     },
+    { "ggml_internal_gdp_read",     ggml_cuda_internal_gdp_read_supported,     ggml_cuda_internal_gdp_read     },
+    { "ggml_internal_gdp_close",    ggml_cuda_internal_gdp_close_supported,    ggml_cuda_internal_gdp_close    },
     { "ggml_internal_mul_mats",     ggml_cuda_internal_mul_mats_supported,     ggml_cuda_internal_mul_mats     },
     { "ggml_internal_mul_mat_rows", ggml_cuda_internal_mul_mat_rows_supported, ggml_cuda_internal_mul_mat_rows },
     { "ggml_internal_indexer_pick", ggml_cuda_internal_indexer_pick_supported, ggml_cuda_internal_indexer_pick },

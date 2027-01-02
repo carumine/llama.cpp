@@ -69,6 +69,7 @@ companion variables described in the source.
 | `LLAMA_Z6_ESPERTI_SPARSI` | off | Keep down matrices by neuron and read only active neurons; exact `1` with CPU-expert prerequisites. |
 | `LLAMA_Z6_ESPERTI_TRACCIA` | empty (off) | Append a binary trace of experts used by each CPU call. |
 | `LLAMA_Z6_FLUSSI_UNITI` | off | Fuse the stream update and reads between model blocks; exact `1`. |
+| `LLAMA_Z6_GDP_LETTURA` | off | Prepare the delta-net inputs and convolution state without joining the q, k and v products, and fuse the output closing; exact `1`. |
 | `LLAMA_Z6_GDP_UNITO` | off | Fuse a block of the recurrent attention into one operation; exact `1`. |
 | `LLAMA_Z6_GRAFI_PICCOLI` | 0 (off) | Keep a prepared graph for each token count up to N. |
 | `LLAMA_Z6_IMMAGINI_PRONTE` | 0 (off) | Cache preprocessed images up to N MiB, keyed by file hash. |

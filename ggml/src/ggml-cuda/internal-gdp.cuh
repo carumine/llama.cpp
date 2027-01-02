@@ -402,3 +402,339 @@ static void ggml_cuda_internal_gdp_step(ggml_backend_cuda_context & ctx, ggml_te
     ggml_cuda_kernel_launch(gdp_step, launch, a);
     CUDA_CHECK(cudaGetLastError());
 }
+
+// Z6 (L100): ggml_internal_gdp_read: the products of q, k and v, their convolution and the L2 norms of q and k in one kernel.
+// One warp handles one row of one sequence. It keeps the convolution history in registers and writes q, k and v in the layout of the delta net.
+// The convolution state is updated in place, including the columns selected by rep_cols_r and the pending columns kept by replay.
+struct gdp_read_params {
+    int64_t hist;
+    int32_t state_stride;
+    int32_t cols_stride;
+    int32_t first;
+    int32_t n_dst;
+    int32_t n_tokens;
+    int32_t n_heads;
+};
+static_assert(sizeof(gdp_read_params) == 8*sizeof(int32_t), "the params of an internal op are 8 integers");
+
+struct gdp_read_args {
+    const float   * wq;
+    const float   * wk;
+    const float   * wv;
+    const float4  * conv;
+    const int32_t * cols;
+    float         * hist;
+    float4        * dst;
+    int             state_stride;
+    int             cols_stride;
+    int             first;
+    int             n_dst;
+    int             n_tokens;
+    int             n_heads;
+    int             n_seqs;
+};
+
+static __device__ __forceinline__ float gdp_read_conv(float x0, float x1, float x2, float x3,
+        float w0, float w1, float w2, float w3) {
+    float sum = __fmaf_rn(x0, w0, 0.0f);
+    sum = __fmaf_rn(x1, w1, sum);
+    sum = __fmaf_rn(x2, w2, sum);
+    sum = __fmaf_rn(x3, w3, sum);
+    sum = __fadd_rn(sum, 0.0f);
+    return ggml_cuda_op_silu_single(sum);
+}
+
+static __device__ __forceinline__ float4 gdp_read_conv4(float4 x0, float4 x1, float4 x2, float4 x3,
+        float4 w0, float4 w1, float4 w2, float4 w3) {
+    return make_float4(
+        gdp_read_conv(x0.x, x1.x, x2.x, x3.x, w0.x, w1.x, w2.x, w3.x),
+        gdp_read_conv(x0.y, x1.y, x2.y, x3.y, w0.y, w1.y, w2.y, w3.y),
+        gdp_read_conv(x0.z, x1.z, x2.z, x3.z, w0.z, w1.z, w2.z, w3.z),
+        gdp_read_conv(x0.w, x1.w, x2.w, x3.w, w0.w, w1.w, w2.w, w3.w));
+}
+
+static __global__ void gdp_read(const gdp_read_args a) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int row = blockIdx.x;
+    const int seq = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int n_h = a.n_heads;
+    int kind, h, u;
+    if (row < n_h) {
+        kind = 0;
+        h = row;
+        u = GDP_R - 1;
+    } else {
+        int r = row - n_h;
+        if (r < n_h*GDP_R) {
+            kind = 1;
+            u = r/n_h;
+            h = r%n_h;
+        } else {
+            kind = 2;
+            r -= n_h*GDP_R;
+            u = r/n_h;
+            h = r%n_h;
+        }
+    }
+
+    const int channels = n_h*GDP_CHANNELS;
+    const int valid = kind != 2 || lane < GDP_V/4;
+    const int i = lane*4;
+    const int ch = kind == 0 ? h*GDP_D + i
+        : kind == 1 ? n_h*GDP_D + (u*n_h + h)*GDP_D + i
+        : n_h*GDP_D*(1 + GDP_R) + (u*n_h + h)*GDP_V + i;
+    float4 * state = (float4 *) (a.hist + (int64_t) seq*a.state_stride);
+    float4 w0 = {}, w1 = {}, w2 = {}, w3 = {};
+    float4 x0 = {}, x1 = {}, x2 = {};
+    if (valid) {
+        const float4 wc0 = a.conv[ch];
+        const float4 wc1 = a.conv[ch + 1];
+        const float4 wc2 = a.conv[ch + 2];
+        const float4 wc3 = a.conv[ch + 3];
+        w0 = make_float4(wc0.x, wc1.x, wc2.x, wc3.x);
+        w1 = make_float4(wc0.y, wc1.y, wc2.y, wc3.y);
+        w2 = make_float4(wc0.z, wc1.z, wc2.z, wc3.z);
+        w3 = make_float4(wc0.w, wc1.w, wc2.w, wc3.w);
+        x0 = state[ch/4 + (int64_t) channels*a.cols[seq*a.cols_stride + 0]/4];
+        x1 = state[ch/4 + (int64_t) channels*a.cols[seq*a.cols_stride + 1]/4];
+        x2 = state[ch/4 + (int64_t) channels*a.cols[seq*a.cols_stride + 2]/4];
+        for (int j = 0; j < GDP_CONV - 1; ++j) {
+            if (j >= a.first && j < a.first + a.n_dst) {
+                const int col = j - a.first;
+                state[ch/4 + (int64_t) channels*col/4] = j == 0 ? x0 : j == 1 ? x1 : x2;
+            }
+        }
+    }
+
+    const int64_t part = (int64_t) GDP_D*n_h*GDP_R*a.n_tokens;
+    const int64_t part_all = part*a.n_seqs;
+    const int64_t part_base = (kind == 0 ? 0 : kind == 1 ? part_all : 2*part_all) + (int64_t) seq*part;
+    for (int token = 0; token < a.n_tokens; ++token) {
+        const int64_t n = (int64_t) token + (int64_t) a.n_tokens*seq;
+        float4 x = {};
+        if (valid) {
+            if (kind == 0) {
+                x = *(const float4 *) (a.wq + n*(GDP_D*n_h) + h*GDP_D + i);
+            } else if (kind == 1) {
+                x = *(const float4 *) (a.wk + n*(GDP_D*n_h*GDP_R) + (u*n_h + h)*GDP_D + i);
+            } else {
+                x = *(const float4 *) (a.wv + n*(GDP_V*n_h*GDP_R) + (u*n_h + h)*GDP_V + i);
+            }
+        }
+
+        if (kind == 0) {
+            for (int e = 0; e < GDP_R - 1; ++e) {
+                const int64_t out = part_base + h*GDP_D + e*GDP_D*n_h + (int64_t) token*GDP_D*n_h*GDP_R + i;
+                a.dst[out/4] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+
+        float4 y = {};
+        if (valid) {
+            y = gdp_read_conv4(x0, x1, x2, x, w0, w1, w2, w3);
+            const int source = GDP_CONV - 1 + token;
+            if (source >= a.first && source < a.first + a.n_dst) {
+                const int col = source - a.first;
+                state[ch/4 + (int64_t) channels*col/4] = x;
+            }
+            x0 = x1;
+            x1 = x2;
+            x2 = x;
+            if (kind != 2) {
+                float sum = 0.0f;
+                sum += y.x*y.x + y.y*y.y + y.z*y.z + y.w*y.w;
+                sum = warp_reduce_sum<WARP_SIZE>(sum);
+                const float scale = rsqrtf(sum/GDP_D + GDP_EPS/GDP_D);
+                y = gdp_mul(gdp_mul(y, scale), 1.0f/11.3137085f);
+            }
+        }
+
+        const int64_t out = part_base + h*GDP_D + u*GDP_D*n_h + (int64_t) token*GDP_D*n_h*GDP_R + i;
+        a.dst[out/4] = y;
+    }
+}
+
+static gdp_read_params ggml_cuda_internal_gdp_read_params(const ggml_tensor * op) {
+    gdp_read_params res;
+    memcpy(&res, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(res));
+    return res;
+}
+
+static bool ggml_cuda_internal_gdp_read_supported(const ggml_tensor * op) {
+    if (op->src[0] == nullptr || op->src[1] == nullptr || op->src[2] == nullptr || op->src[3] == nullptr ||
+            op->src[4] == nullptr || op->src[5] == nullptr) {
+        return false;
+    }
+    const gdp_read_params p = ggml_cuda_internal_gdp_read_params(op);
+    const ggml_tensor * wq = op->src[0];
+    const ggml_tensor * wk = op->src[1];
+    const ggml_tensor * wv = op->src[2];
+    const ggml_tensor * conv = op->src[3];
+    const ggml_tensor * state = op->src[4];
+    const ggml_tensor * cols = op->src[5];
+    if (conv->type != GGML_TYPE_F32 || conv->ne[0] != GDP_CONV || conv->ne[1]%GDP_CHANNELS != 0 ||
+            state->type != GGML_TYPE_F32 || cols->type != GGML_TYPE_I32 || cols->ne[0] != GDP_CONV - 1) {
+        return false;
+    }
+    const int64_t n_h = conv->ne[1]/GDP_CHANNELS;
+    const int64_t n_t = p.n_tokens;
+    const int64_t n_s = cols->ne[1];
+    if (n_h <= 0 || n_t <= 0 || n_s <= 0 || n_t > INT32_MAX/n_s) {
+        return false;
+    }
+    const int64_t n = n_t*n_s;
+    const int64_t channels = n_h*GDP_CHANNELS;
+    const int64_t n_hist = state->ne[0]/channels;
+    const int64_t n_out = 3*GDP_D*n_h*GDP_R*n;
+    const auto vec = [](const ggml_tensor * t, int64_t n0, int64_t n1) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == n0 && t->ne[1] == n1 && ggml_is_contiguous(t);
+    };
+    if (!vec(wq, GDP_D*n_h, n) || !vec(wk, GDP_D*n_h*GDP_R, n) || !vec(wv, GDP_V*n_h*GDP_R, n) ||
+            !vec(conv, GDP_CONV, channels) || !vec(state, channels*n_hist, state->ne[1]) ||
+            cols->ne[1] != n_s || cols->nb[0] != sizeof(int32_t) || state->ne[0]%channels != 0 || n_hist < GDP_CONV - 1 ||
+            op->type != GGML_TYPE_F32 || op->ne[0] != n_out || op->ne[1] != 1 || op->ne[2] != 1 || op->ne[3] != 1 ||
+            !ggml_is_contiguous(op) || p.first < 0 || p.n_dst < 1 || p.first + p.n_dst > GDP_CONV - 1 + n_t ||
+            p.n_dst > n_hist || p.state_stride < 0 || p.cols_stride < 0 || p.n_heads != n_h ||
+            state->nb[1]%sizeof(float4) != 0 || cols->nb[1]%sizeof(int32_t) != 0) {
+        return false;
+    }
+    return true;
+}
+
+static void ggml_cuda_internal_gdp_read(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const gdp_read_params p = ggml_cuda_internal_gdp_read_params(dst);
+    const int64_t n_h = dst->src[3]->ne[1]/GDP_CHANNELS;
+    gdp_read_args a = {};
+    a.wq = (const float *) dst->src[0]->data;
+    a.wk = (const float *) dst->src[1]->data;
+    a.wv = (const float *) dst->src[2]->data;
+    a.conv = (const float4 *) dst->src[3]->data;
+    a.cols = (const int32_t *) dst->src[5]->data;
+    a.hist = (float *) (intptr_t) p.hist;
+    a.dst = (float4 *) dst->data;
+    a.state_stride = p.state_stride;
+    a.cols_stride = p.cols_stride;
+    a.first = p.first;
+    a.n_dst = p.n_dst;
+    a.n_tokens = p.n_tokens;
+    a.n_heads = (int) n_h;
+    a.n_seqs = (int) dst->src[5]->ne[1];
+    GGML_ASSERT(a.hist != nullptr);
+    const int rows = (int) n_h*(1 + 2*GDP_R);
+    const ggml_cuda_kernel_launch_params launch(dim3(rows, dst->src[5]->ne[1]), dim3(WARP_SIZE), 0, ctx.stream());
+    ggml_cuda_kernel_launch(gdp_read, launch, a);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Z6 (L100): the last reflection, silu(wg), the RMS norm of each head and ssm_norm in one kernel.
+struct gdp_close_params {
+    float eps;
+};
+
+struct gdp_close_args {
+    const float   * x;
+    const float   * gate;
+    const float   * norm;
+    float         * dst;
+    int64_t         x_head_stride;
+    int64_t         x_token_stride;
+    int             n_heads;
+    int             n_tokens;
+    float           eps;
+};
+
+static __global__ void gdp_close(const gdp_close_args a) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int row = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
+    if (row >= a.n_heads*a.n_tokens) {
+        return;
+    }
+    const int lane  = threadIdx.x%WARP_SIZE;
+    const int head  = row%a.n_heads;
+    const int token = row/a.n_heads;
+    float4 x = {}, gate = {}, y = {};
+    if (lane < GDP_V/4) {
+        x = *(const float4 *) (a.x + (int64_t) head*a.x_head_stride + (int64_t) token*a.x_token_stride + lane*4);
+        gate = *(const float4 *) (a.gate + (int64_t) token*GDP_V*a.n_heads + head*GDP_V + lane*4);
+        y.x = __fmul_rn(ggml_cuda_op_silu_single(gate.x), x.x);
+        y.y = __fmul_rn(ggml_cuda_op_silu_single(gate.y), x.y);
+        y.z = __fmul_rn(ggml_cuda_op_silu_single(gate.z), x.z);
+        y.w = __fmul_rn(ggml_cuda_op_silu_single(gate.w), x.w);
+    }
+
+    float tmp = 0.0f;
+    if (lane < GDP_V/4) {
+        tmp += y.x*y.x + y.y*y.y + y.z*y.z + y.w*y.w;
+    }
+    tmp = warp_reduce_sum<WARP_SIZE>(tmp);
+    const float scale = rsqrtf(tmp/GDP_V + a.eps);
+    if (lane < GDP_V/4) {
+        const float4 norm = *(const float4 *) (a.norm + head*GDP_V + lane*4);
+        float4 r = make_float4(__fmul_rn(scale, y.x), __fmul_rn(scale, y.y), __fmul_rn(scale, y.z), __fmul_rn(scale, y.w));
+        r.x = __fmul_rn(r.x, norm.x);
+        r.y = __fmul_rn(r.y, norm.y);
+        r.z = __fmul_rn(r.z, norm.z);
+        r.w = __fmul_rn(r.w, norm.w);
+        *(float4 *) (a.dst + (int64_t) token*GDP_V*a.n_heads + head*GDP_V + lane*4) = r;
+    }
+}
+
+static gdp_close_params ggml_cuda_internal_gdp_close_params(const ggml_tensor * op) {
+    gdp_close_params res;
+    memcpy(&res, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(res));
+    return res;
+}
+
+static bool ggml_cuda_internal_gdp_close_supported(const ggml_tensor * op) {
+    if (op->src[0] == nullptr || op->src[1] == nullptr || op->src[2] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * x = op->src[0];
+    const ggml_tensor * gate = op->src[1];
+    const ggml_tensor * norm = op->src[2];
+    const int64_t n_h = x->ne[1];
+    const int64_t n_t = x->ne[2];
+    if (x->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+            x->ne[0] != GDP_V || x->ne[3] != 1 || n_h <= 0 || n_t <= 0 || n_h > INT32_MAX/n_t ||
+            x->nb[0] != sizeof(float) || x->nb[1] < GDP_V*sizeof(float) || x->nb[1]%sizeof(float4) != 0 ||
+            x->nb[2] < x->nb[1]*n_h || x->nb[2]%sizeof(float4) != 0 ||
+            gate->ne[0] != GDP_V*n_h || gate->ne[1] != n_t || gate->ne[2] != 1 || gate->ne[3] != 1 ||
+            norm->ne[0] != GDP_V*n_h || ggml_nelements(norm) != GDP_V*n_h ||
+            op->ne[0] != GDP_V*n_h*n_t || op->ne[1] != 1 || op->ne[2] != 1 || op->ne[3] != 1 ||
+            !ggml_is_contiguous(gate) || !ggml_is_contiguous(norm) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    if ((x->data != nullptr && (uintptr_t) x->data%sizeof(float4) != 0) ||
+            (gate->data != nullptr && (uintptr_t) gate->data%sizeof(float4) != 0) ||
+            (norm->data != nullptr && (uintptr_t) norm->data%sizeof(float4) != 0) ||
+            (op->data != nullptr && (uintptr_t) op->data%sizeof(float4) != 0)) {
+        return false;
+    }
+    return true;
+}
+
+static void ggml_cuda_internal_gdp_close(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const gdp_close_params p = ggml_cuda_internal_gdp_close_params(dst);
+    const ggml_tensor * x = dst->src[0];
+    gdp_close_args a = {};
+    a.x = (const float *) x->data;
+    a.gate = (const float *) dst->src[1]->data;
+    a.norm = (const float *) dst->src[2]->data;
+    a.dst = (float *) dst->data;
+    a.x_head_stride = x->nb[1]/sizeof(float);
+    a.x_token_stride = x->nb[2]/sizeof(float);
+    a.n_heads = (int) x->ne[1];
+    a.n_tokens = (int) x->ne[2];
+    a.eps = p.eps;
+    const int rows = a.n_heads*a.n_tokens;
+    const int warps = 8;
+    const int threads = warps*WARP_SIZE;
+    const ggml_cuda_kernel_launch_params launch(dim3((rows + warps - 1)/warps), dim3(threads), 0, ctx.stream());
+    ggml_cuda_kernel_launch(gdp_close, launch, a);
+    CUDA_CHECK(cudaGetLastError());
+}
