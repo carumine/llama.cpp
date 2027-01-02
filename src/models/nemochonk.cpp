@@ -1195,9 +1195,9 @@ struct z6_gdp_read {
         if (!enabled() || cparams.cb_eval != nullptr || !cparams.rs_replay || !inp->has_rep || !inp->rs_in_place || inp->rs_z >= 0 ||
                 t <= 4 || s <= 0 || hparams.ssm_d_state != d || hparams.ssm_d_inner != v*n_h ||
                 hparams.ssm_householder_count != r || hparams.ssm_d_conv != conv || state == nullptr || cols == nullptr ||
-                state->type != GGML_TYPE_F32 || cols->type != GGML_TYPE_I32 || state->data == nullptr || cols->data == nullptr ||
+                state->type != GGML_TYPE_F32 || cols->type != GGML_TYPE_I32 || state->data == nullptr || // cols is an input: it has no buffer yet
                 l.ssm_conv1d->type != GGML_TYPE_F32 || l.ssm_conv1d->ne[0] != conv || l.ssm_conv1d->ne[1] != channels ||
-                !z6_hc_steps::same_device({ l.ssm_conv1d, l.wq, l.wk, l.wv, state, cols }) ||
+                !z6_hc_steps::same_device({ l.ssm_conv1d, l.wq, l.wk, l.wv, state }) ||
                 state->ne[0] != channels*n_hist || state->ne[1] < inp->mctx->get_head() + s ||
                 cols->ne[0] != conv - 1 || cols->ne[1] != s || state->nb[0] != sizeof(float) || cols->nb[0] != sizeof(int32_t) ||
                 state->nb[1]%(4*sizeof(float)) != 0 || state->nb[1]/sizeof(float) > INT32_MAX || cols->nb[1]/sizeof(int32_t) > INT32_MAX) {
@@ -1339,7 +1339,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
         z6_gdp_close close;
         auto * closed = close.build(ctx0, out, wg, l.ssm_norm, hparams.f_norm_rms_eps);
-        const bool close_op = closed != nullptr && z6_hc_steps::same_device({ l.ssm_conv1d, wg, l.ssm_norm }) &&
+        const bool close_op = closed != nullptr && z6_hc_steps::same_device({ l.ssm_conv1d, l.wg, l.ssm_norm }) &&
             ggml_backend_dev_supports_op(z6_hc_steps::device(l.ssm_conv1d), close.op);
         if (close_op) {
             ggml_build_forward_expand(gf, closed);
