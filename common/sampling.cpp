@@ -15,6 +15,7 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <unordered_map>
@@ -740,6 +741,56 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
     }
 
     gsmpl->reset();
+}
+
+static bool common_sampler_z6_costo_fisso_enabled() {
+    const char * env = getenv("LLAMA_Z6_COSTO_FISSO");
+    return env && strcmp(env, "1") == 0;
+}
+
+// Z6 (L110): replay only the history that can affect the next token.
+bool common_sampler_replay_prompt(struct common_sampler * gsmpl, const llama_tokens & tokens, size_t & n_replayed) {
+    if (!gsmpl || !common_sampler_z6_costo_fisso_enabled() || gsmpl->anticopia || gsmpl->params.backend_sampling) {
+        return false;
+    }
+
+    const auto & params = gsmpl->params;
+    size_t window = (size_t) std::max<int32_t>(32, params.n_prev);
+    for (const auto type : params.samplers) {
+        if (type == COMMON_SAMPLER_TYPE_PENALTIES && params.penalty_last_n != 0 &&
+                (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
+            if (params.penalty_last_n < 0) {
+                return false;
+            }
+            window = std::max(window, (size_t) params.penalty_last_n);
+        } else if (type == COMMON_SAMPLER_TYPE_DRY && params.dry_multiplier != 0.0f &&
+                params.dry_base >= 1.0f && params.dry_penalty_last_n != 0) {
+            if (params.dry_penalty_last_n < 0) {
+                return false;
+            }
+            window = std::max(window, (size_t) params.dry_penalty_last_n);
+        }
+    }
+
+    static std::once_flag log_flag;
+    std::call_once(log_flag, [window] {
+        LOG_INF("Z6 (L110): short prompt sampler replay, window = %zu\n", window);
+    });
+
+    std::vector<llama_token> replay;
+    replay.reserve(std::min(window, tokens.size()));
+    for (size_t i = tokens.size(); i > 0 && replay.size() < window; ) {
+        const llama_token id = tokens[--i];
+        if (id != LLAMA_TOKEN_NULL) {
+            replay.push_back(id);
+        }
+    }
+    std::reverse(replay.begin(), replay.end());
+    for (const llama_token id : replay) {
+        common_sampler_accept(gsmpl, id, false);
+    }
+    n_replayed = replay.size();
+    return true;
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {

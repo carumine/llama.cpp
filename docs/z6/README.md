@@ -57,6 +57,7 @@ companion variables described in the source.
 | `LLAMA_Z6_CANDIDATI` | 0 (off) | With a divided head, send only candidates that can enter top-k; nonzero. Value 2 also enables comparison tests in sampling. |
 | `LLAMA_Z6_CATENA` | 0 | Draft chaining level, clamped to 0–2: one draft graph, and at level 2 the target can start before the host knows the tokens. |
 | `LLAMA_Z6_CKPT_IMMAGINE` | off | Keep a checkpoint after an image so the next turn does not encode it again; nonzero. |
+| `LLAMA_Z6_COSTO_FISSO` | off | Reuse pinned checkpoint buffers and shorten prompt sampler replay; exact `1`. |
 | `LLAMA_Z6_DENSE_DIVISE` | 0 | Bitmask of work divided between devices: 1 recurrent keys, 2 output-head rows, 4 dense blocks, 8 shared experts, 16 hot experts, 32 early values, 64 other-attention queries. |
 | `LLAMA_Z6_EMBD_SCHEDA` | off | Let the device read token embeddings for small batches; nonzero, or automatically with `LLAMA_Z6_CATENA=2`. |
 | `LLAMA_Z6_ESPERTI_A_PEZZI` | off | Dynamic work sharing between CPU expert threads instead of fixed shares; exact `1`. |

@@ -107,6 +107,39 @@
 #include <nvml.h>
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+// Z6 (L110): release pooled host buffers before the CUDA context is destroyed.
+struct z6_host_cleanup_state {
+    std::mutex mutex;
+    ggml_backend_cuda_z6_host_buffer_cleanup_t callback = nullptr;
+    void * userdata = nullptr;
+};
+
+static z6_host_cleanup_state & z6_host_cleanup() {
+    static auto * state = new z6_host_cleanup_state;
+    return *state;
+}
+
+void ggml_backend_cuda_set_z6_host_buffer_cleanup(ggml_backend_cuda_z6_host_buffer_cleanup_t callback, void * userdata) {
+    auto & state = z6_host_cleanup();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.callback = callback;
+    state.userdata = userdata;
+}
+
+static void ggml_cuda_z6_host_buffer_cleanup() {
+    auto & state = z6_host_cleanup();
+    ggml_backend_cuda_z6_host_buffer_cleanup_t callback;
+    void * userdata;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        callback = state.callback;
+        userdata = state.userdata;
+    }
+    if (callback) {
+        callback(userdata);
+    }
+}
+
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
 
 #define GGML_LOG_WARN_ONCE(str) \
@@ -2487,6 +2520,7 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    ggml_cuda_z6_host_buffer_cleanup();
     delete cuda_ctx;
     delete backend;
 }
@@ -4452,6 +4486,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_z6_host_buffer_cleanup") == 0) {
+        return (void *)ggml_backend_cuda_set_z6_host_buffer_cleanup;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;

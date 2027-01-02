@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
+#include <cstring>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_copy_descriptor {
@@ -52,12 +54,46 @@ static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_de
     }
 }
 
+static bool ggml_cuda_z6_costo_fisso_enabled();
+
+static bool ggml_cuda_batch_copy_mapped(void * host, unsigned char ** device) {
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, host) != cudaSuccess || attr.type != cudaMemoryTypeHost) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (cudaHostGetDevicePointer((void **) device, host, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        *device = nullptr;
+        return false;
+    }
+    return true;
+}
+
 struct ggml_cuda_batch_copy_mapping {
     void * host = nullptr;
     unsigned char * device = nullptr;
 
+    bool registered = false;
+    bool already_mapped = false;
+
     ggml_cuda_batch_copy_mapping(void * host, size_t size) {
-        const cudaError_t err = cudaHostRegister(host, size, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        // Z6 (L110): pinned pool buffers are already mapped; do not register them again.
+        if (ggml_cuda_z6_costo_fisso_enabled() && ggml_cuda_batch_copy_mapped(host, &device)) {
+            this->host = host;
+            already_mapped = true;
+            return;
+        }
+
+        cudaError_t err = cudaHostRegister(host, size, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        if (err == cudaErrorHostMemoryAlreadyRegistered && ggml_cuda_z6_costo_fisso_enabled()) {
+            this->host = host;
+            if (ggml_cuda_batch_copy_mapped(host, &device)) {
+                already_mapped = true;
+                return;
+            }
+            return;
+        }
         if (err != cudaSuccess) {
             (void) cudaGetLastError();
             GGML_LOG_DEBUG("%s: failed to register %.2f MiB of pinned memory: %s\n", __func__,
@@ -65,6 +101,7 @@ struct ggml_cuda_batch_copy_mapping {
             return;
         }
         this->host = host;
+        registered = true;
         if (cudaHostGetDevicePointer((void **) &device, host, 0) != cudaSuccess) {
             (void) cudaGetLastError();
             device = nullptr;
@@ -76,13 +113,18 @@ struct ggml_cuda_batch_copy_mapping {
     ggml_cuda_batch_copy_mapping & operator=(const ggml_cuda_batch_copy_mapping &) = delete;
 
     ~ggml_cuda_batch_copy_mapping() {
-        if (host) {
+        if (registered) {
             // Release only the registration acquired by this object.
             CUDA_CHECK(cudaHostUnregister(host));
         }
     }
 };
 #endif
+
+static bool ggml_cuda_z6_costo_fisso_enabled() {
+    const char * env = getenv("LLAMA_Z6_COSTO_FISSO");
+    return env && strcmp(env, "1") == 0;
+}
 
 static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         const ggml_tensor * const * tensors, const void * const * data, const size_t * offsets,
@@ -98,6 +140,7 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     return false;
 #else
     const bool to_host = direction == cudaMemcpyDeviceToHost;
+    const bool z6_enabled = ggml_cuda_z6_costo_fisso_enabled();
     // Provisional dispatch values based on experiments.
     constexpr size_t min_batch_reads = 128;
     constexpr size_t max_kernel_read_bytes = 128 * 1024;
@@ -132,7 +175,7 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     if (n_reads > SIZE_MAX / sizeof(ggml_cuda_batch_copy_descriptor) || n_reads > INT_MAX) {
         return false;
     }
-    if (n_reads < 2 || (n_reads < min_batch_reads && n_reads_small == n_reads)) {
+    if (n_reads < 2 || (!z6_enabled && n_reads < min_batch_reads && n_reads_small == n_reads)) {
         return false;
     }
     std::sort(ranges.begin(), ranges.end());
@@ -150,6 +193,38 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
     if (!mapping.host) {
         return false;
+    }
+    const bool z6_mapped = z6_enabled && mapping.already_mapped;
+    if (!z6_mapped && n_reads < min_batch_reads && n_reads_small == n_reads) {
+        return false;
+    }
+    if (z6_mapped) {
+        // Z6 (L110): coalesce adjacent host and device ranges into fewer DMA copies.
+        size_t i = 0;
+        while (i < n_tensors) {
+            if (sizes[i] == 0) {
+                ++i;
+                continue;
+            }
+            const size_t first = i;
+            const uintptr_t host = (uintptr_t) data[first];
+            const uintptr_t tensor = (uintptr_t) tensors[first]->data + offsets[first];
+            size_t total = 0;
+            while (i < n_tensors && sizes[i] != 0) {
+                if (i != first && ((uintptr_t) data[i] != host + total ||
+                        (uintptr_t) tensors[i]->data + offsets[i] != tensor + total)) {
+                    break;
+                }
+                total += sizes[i];
+                ++i;
+            }
+            void * host_ptr = const_cast<void *>(data[first]);
+            void * tensor_ptr = (char *) tensors[first]->data + offsets[first];
+            CUDA_CHECK(cudaMemcpyAsync(to_host ? host_ptr : tensor_ptr,
+                    to_host ? tensor_ptr : host_ptr, total, direction, cudaStreamPerThread));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return true;
     }
     // Reads selected for the kernel; zero means all reads use DMA.
     size_t n_reads_kernel = mapping.device && n_reads_small >= min_batch_reads ? n_reads_small : 0;

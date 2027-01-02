@@ -1,4 +1,5 @@
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
 
@@ -26,11 +27,13 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -2891,6 +2894,192 @@ bool common_prompt_batch_decode(
     }
 
     return true;
+}
+
+// Z6 (L110): checkpoint storage can outlive the checkpoint object through shared_ptr.
+// Z6 (L110): the pool owns only released blocks; active blocks stay out of the free list.
+namespace {
+
+struct common_state_block {
+    ggml_backend_buffer_t buffer = nullptr;
+    void * data = nullptr;
+    size_t size = 0;
+    bool retired = false;
+
+    ~common_state_block() {
+        if (buffer) {
+            ggml_backend_buffer_free(buffer);
+        }
+    }
+};
+
+struct common_state_pool_state {
+    std::mutex mutex;
+    std::unordered_map<void *, common_state_block *> active;
+    std::vector<common_state_block *> free;
+};
+
+static common_state_pool_state & common_state_pool() {
+    // Z6 (L110): CUDA teardown order is not controllable; keep the registry alive until process exit.
+    static auto * state = new common_state_pool_state;
+    return *state;
+}
+
+static void common_state_pool_clear(void *) {
+    auto & pool = common_state_pool();
+    std::vector<common_state_block *> discard;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        discard.swap(pool.free);
+        for (auto & it : pool.active) {
+            it.second->retired = true;
+        }
+    }
+    for (auto * block : discard) {
+        delete block;
+    }
+}
+
+static void common_state_pool_register_cleanup() {
+    using set_cleanup_fn = void (*)(void (*)(void *), void *);
+    for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+        auto * reg = ggml_backend_reg_get(i);
+        auto * set = (set_cleanup_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_z6_host_buffer_cleanup");
+        if (set) {
+            set(common_state_pool_clear, nullptr);
+            return;
+        }
+    }
+}
+
+static common_state_block * common_state_block_new(size_t n) {
+    ggml_backend_buffer_t buffer = nullptr;
+
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto * dev = ggml_backend_dev_get(i);
+        auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (!host_buft) {
+            continue;
+        }
+        common_state_pool_register_cleanup();
+        buffer = ggml_backend_buft_alloc_buffer(host_buft, n);
+        if (!buffer) {
+            continue;
+        }
+        if (ggml_backend_buffer_get_base(buffer)) {
+            break;
+        }
+        ggml_backend_buffer_free(buffer);
+        buffer = nullptr;
+    }
+
+    if (!buffer) {
+        buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), n);
+    }
+    if (!buffer || !ggml_backend_buffer_get_base(buffer)) {
+        if (buffer) {
+            ggml_backend_buffer_free(buffer);
+        }
+        return nullptr;
+    }
+
+    auto * block = new (std::nothrow) common_state_block;
+    if (!block) {
+        ggml_backend_buffer_free(buffer);
+        throw std::bad_alloc();
+    }
+    block->buffer = buffer;
+    block->data = ggml_backend_buffer_get_base(buffer);
+    block->size = n;
+    return block;
+}
+
+} // namespace
+
+bool common_state_pool_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_Z6_COSTO_FISSO");
+        return env && strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
+void * common_state_pool_allocate(size_t n) {
+    if (n == 0) {
+        return nullptr;
+    }
+
+    static std::once_flag log_flag;
+    std::call_once(log_flag, [] {
+        LOG_INF("Z6 (L110): checkpoint buffer pool enabled\n");
+    });
+
+    auto & pool = common_state_pool();
+    common_state_block * block = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        size_t best = pool.free.size();
+        for (size_t i = 0; i < pool.free.size(); ++i) {
+            if (pool.free[i]->size >= n &&
+                    (best == pool.free.size() || pool.free[i]->size < pool.free[best]->size)) {
+                best = i;
+            }
+        }
+        if (best != pool.free.size()) {
+            block = pool.free[best];
+            pool.free.erase(pool.free.begin() + best);
+            try {
+                pool.active.emplace(block->data, block);
+            } catch (...) {
+                delete block;
+                throw;
+            }
+            return block->data;
+        }
+    }
+
+    block = common_state_block_new(n);
+    if (!block) {
+        throw std::bad_alloc();
+    }
+    try {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        pool.active.emplace(block->data, block);
+    } catch (...) {
+        delete block;
+        throw;
+    }
+    return block->data;
+}
+
+void common_state_pool_deallocate(void * p, size_t n) {
+    (void) n;
+    if (!p) {
+        return;
+    }
+
+    auto & pool = common_state_pool();
+    common_state_block * discard = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        const auto it = pool.active.find(p);
+        if (it == pool.active.end()) {
+            return;
+        }
+        auto * block = it->second;
+        pool.active.erase(it);
+        // Z6 (L110): at most four released blocks, including fallback allocations.
+        if (!block->retired && pool.free.size() < 4) {
+            try {
+                pool.free.push_back(block);
+            } catch (...) {
+                discard = block;
+            }
+        } else {
+            discard = block;
+        }
+    }
+    delete discard;
 }
 
 size_t common_prompt_checkpoint::size() const {

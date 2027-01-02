@@ -394,6 +394,9 @@ llama_build_and_test(test-moe-cache-ops.cpp)
 # Z6 indexer pick with many tokens
 llama_build_and_test(test-z6-lettura.cpp LINK ggml)
 
+# Z6 checkpoint storage reuse and copy timing
+llama_build_and_test(test-z6-costo-fisso.cpp)
+
 # Autonomous CPU reading benchmark; run manually with the required thread/NUMA setup
 llama_build(test-z6-lettura-cpu.cpp LINK llama)
 target_include_directories(test-z6-lettura-cpu PRIVATE ${PROJECT_SOURCE_DIR}/src)
